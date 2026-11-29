@@ -3,6 +3,7 @@
 //! Wraps `kube-rs` to provide domain-specific methods for the UI.
 
 pub mod deployments;
+pub mod events;
 pub mod logs;
 pub mod namespaces;
 pub mod nodes;
@@ -56,6 +57,26 @@ impl KubeClient {
     pub(crate) fn client(&self) -> &Client {
         &self.client
     }
+
+    #[cfg(test)]
+    pub(crate) fn from_client(client: Client) -> Self {
+        Self { client }
+    }
+}
+
+/// Return the age in whole seconds since `ts`.
+pub(crate) fn age_from_timestamp(ts: k8s_openapi::jiff::Timestamp) -> i64 {
+    k8s_openapi::jiff::Timestamp::now()
+        .duration_since(ts)
+        .as_secs()
+}
+
+/// Return the age of a Kubernetes resource in whole seconds since creation, or `0` if unset.
+pub(crate) fn age_secs<R: kube::ResourceExt>(resource: &R) -> i64 {
+    resource
+        .creation_timestamp()
+        .map(|ts| age_from_timestamp(ts.0))
+        .unwrap_or(0)
 }
 
 #[cfg(test)]

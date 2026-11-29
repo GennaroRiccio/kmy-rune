@@ -251,10 +251,7 @@ fn pod_to_summary(pod: Pod) -> PodSummary {
         }
     };
 
-    let age_secs = pod
-        .creation_timestamp()
-        .map(|ts| (chrono::Utc::now() - ts.0).num_seconds())
-        .unwrap_or(0);
+    let age_secs = super::age_secs(&pod);
 
     PodSummary {
         name,

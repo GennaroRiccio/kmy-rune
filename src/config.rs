@@ -229,8 +229,26 @@ fn default_request_timeout() -> u64 {
     30
 }
 
-fn default_window_title() -> String {
-    "kmy-rune — Kubernetes Manager".to_string()
+/// Format a window/application title so it always includes the current package version.
+pub fn format_title_with_version(title: &str) -> String {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return default_window_title();
+    }
+    let version = env!("CARGO_PKG_VERSION");
+    if trimmed.contains(version) {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed} v{version}")
+    }
+}
+
+/// Default application window title including the current package version.
+pub fn default_window_title() -> String {
+    format!(
+        "kmy-rune — My Kubernetes Manager v{}",
+        env!("CARGO_PKG_VERSION")
+    )
 }
 
 fn default_window_width() -> f32 {
@@ -288,11 +306,11 @@ impl AppConfig {
         kubeconfig_override: Option<PathBuf>,
     ) -> KmyResult<Self> {
         let mut figment = Figment::new()
-            .merge(Toml::file("kmy-rune.toml").nested())
+            .merge(Toml::file("kmy-rune.toml"))
             .merge(Env::prefixed("KMY_RUNE_").global());
 
         if let Some(path) = config_path {
-            figment = figment.merge(Toml::file(path).nested());
+            figment = figment.merge(Toml::file(path));
         }
 
         let mut config: AppConfig = figment.extract().map_err(Error::Config)?;
@@ -422,5 +440,26 @@ mod tests {
         assert_eq!(config.kubernetes.request_timeout_secs, 60);
         assert_eq!(config.ui.window_width, 1600.0);
         assert_eq!(config.ui.theme, ThemeMode::Dark);
+    }
+
+    #[test]
+    fn test_window_title_includes_version() {
+        let version = env!("CARGO_PKG_VERSION");
+        assert_eq!(
+            AppConfig::default().ui.window_title,
+            format!("kmy-rune — Kubernetes Manager v{version}")
+        );
+        assert_eq!(
+            format_title_with_version("kmy-rune"),
+            format!("kmy-rune v{version}")
+        );
+        assert_eq!(
+            format_title_with_version(&format!("kmy-rune v{version}")),
+            format!("kmy-rune v{version}")
+        );
+        assert_eq!(
+            format_title_with_version("   "),
+            format!("kmy-rune — Kubernetes Manager v{version}")
+        );
     }
 }

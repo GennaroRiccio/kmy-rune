@@ -55,9 +55,14 @@ pub fn cell_muted(value: impl Into<String>, width: f32, t: &tok::Theme) -> El {
 
 /// Header row for a table: `(title, width)` per column.
 pub fn table_header(columns: &[(&str, f32)], t: &tok::Theme) -> El {
+    table_header_with_gap(columns, tok::space::S3, t)
+}
+
+/// Header row for a table with an explicit inter-column gap.
+pub fn table_header_with_gap(columns: &[(&str, f32)], gap: f32, t: &tok::Theme) -> El {
     let mut header = row()
         .w_full()
-        .gap(tok::space::S3)
+        .gap(gap)
         .px(tok::space::S3)
         .py(tok::space::S2)
         .fill(t.control_track);

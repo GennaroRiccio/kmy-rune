@@ -111,10 +111,7 @@ fn pv_to_summary(pv: PersistentVolume) -> PvSummary {
         .unwrap_or("Filesystem")
         .to_string();
 
-    let age_secs = pv
-        .creation_timestamp()
-        .map(|ts| (chrono::Utc::now() - ts.0).num_seconds())
-        .unwrap_or(0);
+    let age_secs = super::age_secs(&pv);
 
     PvSummary {
         name,
@@ -154,10 +151,7 @@ fn pvc_to_summary(pvc: PersistentVolumeClaim) -> PvcSummary {
 
     let storage_class = spec.and_then(|s| s.storage_class_name.clone());
 
-    let age_secs = pvc
-        .creation_timestamp()
-        .map(|ts| (chrono::Utc::now() - ts.0).num_seconds())
-        .unwrap_or(0);
+    let age_secs = super::age_secs(&pvc);
 
     PvcSummary {
         name,

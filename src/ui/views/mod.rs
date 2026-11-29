@@ -2,7 +2,9 @@
 
 pub mod alerts;
 pub mod deployments;
+pub mod events;
 pub mod logs;
+pub mod namespaces;
 pub mod nodes;
 pub mod overview;
 pub mod pods;
@@ -41,7 +43,10 @@ pub fn root_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
 }
 
 fn top_bar(s: &AppState, t: &tok::Theme) -> El {
-    let title = text("kmy-rune").font(type_::TITLE).color(t.text);
+    let title = text(&s.app_title)
+        .font(type_::TITLE)
+        .color(t.text)
+        .truncate();
 
     let cluster = text(format!(
         "{} nodes · {} pods · {} deployments",
@@ -61,6 +66,28 @@ fn top_bar(s: &AppState, t: &tok::Theme) -> El {
         .child(title)
         .child(cluster)
         .child(el().grow(1.0));
+
+    // Namespace selector row
+    let ns_selector = row()
+        .items_center()
+        .gap(tok::space::S3)
+        .child(
+            text(
+                s.selected_namespace
+                    .clone()
+                    .unwrap_or_else(|| "all".to_string()),
+            )
+            .font(type_::LABEL)
+            .color(t.text_secondary),
+        )
+        .child(button("Select Namespace", t).on_press(|st: &mut AppState| {
+            // Cycle through available namespaces (default -> first available -> ... -> all).
+            st.cycle_namespace();
+        }))
+        .child(button("Set to default", t).on_press(|st: &mut AppState| {
+            st.selected_namespace = None;
+        }));
+    bar = bar.child(ns_selector);
 
     if s.loading {
         bar = bar.child(pill("Refreshing…", super::theme::info()));
@@ -136,11 +163,13 @@ fn content(s: &AppState, t: &tok::Theme) -> El {
     let view = match s.active_tab {
         NavTab::Overview => overview::view(s, t),
         NavTab::Nodes => nodes::view(s, t),
+        NavTab::Namespaces => namespaces::view(s, t),
         NavTab::Pods => pods::view(s, t),
         NavTab::Deployments => deployments::view(s, t),
         NavTab::Services => services::view(s, t),
         NavTab::Volumes => volumes::view(s, t),
         NavTab::Logs => logs::view(s, t),
+        NavTab::Events => events::view(s, t),
         NavTab::Alerts => alerts::view(s, t),
     };
 

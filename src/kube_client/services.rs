@@ -1,6 +1,6 @@
 //! Service and namespace operations.
 
-use k8s_openapi::api::core::v1::{Namespace, Service};
+use k8s_openapi::api::core::v1::Service;
 use kube::{Api, ResourceExt};
 use serde::{Deserialize, Serialize};
 use tracing::instrument;
@@ -57,12 +57,8 @@ impl KubeClient {
     /// List all namespaces.
     #[instrument(skip(self))]
     pub async fn list_namespaces(&self) -> Result<Vec<String>> {
-        let api: Api<Namespace> = Api::all(self.client().clone());
-        let ns = api
-            .list(&Default::default())
-            .await
-            .map_err(Error::KubeClient)?;
-        Ok(ns.items.iter().map(|n| n.name_any()).collect())
+        let summaries = self.list_namespace_summaries().await?;
+        Ok(summaries.into_iter().map(|n| n.name).collect())
     }
 }
 
@@ -103,10 +99,7 @@ fn service_to_summary(svc: Service) -> ServiceSummary {
 
     let selector = spec.and_then(|s| s.selector.clone()).unwrap_or_default();
 
-    let age_secs = svc
-        .creation_timestamp()
-        .map(|ts| (chrono::Utc::now() - ts.0).num_seconds())
-        .unwrap_or(0);
+    let age_secs = super::age_secs(&svc);
 
     ServiceSummary {
         name,

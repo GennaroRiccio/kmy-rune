@@ -159,10 +159,7 @@ fn deployment_to_summary(d: Deployment) -> DeploymentSummary {
         })
         .unwrap_or_default();
 
-    let age_secs = d
-        .creation_timestamp()
-        .map(|ts| (chrono::Utc::now() - ts.0).num_seconds())
-        .unwrap_or(0);
+    let age_secs = super::age_secs(&d);
 
     DeploymentSummary {
         name,

@@ -33,7 +33,8 @@ pub fn run(
 ) -> Result<()> {
     let size = (config.ui.window_width, config.ui.window_height);
     // `AppSpec::title` is `&'static str`; the title is configured once per process.
-    let title: &'static str = Box::leak(config.ui.window_title.clone().into_boxed_str());
+    let title_str = crate::config::format_title_with_version(&config.ui.window_title);
+    let title: &'static str = Box::leak(title_str.into_boxed_str());
 
     bridge::install(
         Backend {
@@ -57,14 +58,16 @@ pub fn run(
 /// Build the UI state once, before the first frame.
 fn init_state() -> AppState {
     let backend = bridge::backend();
-    AppState::new(
+    let mut state = AppState::new(
         backend.kube.clone(),
         backend.metrics.clone(),
         backend.alerts.clone(),
         bridge::take_update_receiver(),
         bridge::command_sender(),
         backend.config.ui.theme != ThemeMode::Light,
-    )
+    );
+    state.app_title = crate::config::format_title_with_version(&backend.config.ui.window_title);
+    state
 }
 
 /// Drain worker updates at the start of every frame.

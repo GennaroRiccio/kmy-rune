@@ -14,24 +14,25 @@ use std::time::Duration;
 
 use tokio::sync::mpsc as tokio_mpsc;
 use tokio::time::MissedTickBehavior;
-use tracing::{info, warn};
 
 use crate::alerting::{Alert, AlertManager};
 use crate::config::AppConfig;
 use crate::kube_client::{
-    KubeClient, deployments::DeploymentSummary, logs::LogLine, nodes::NodeSummary,
-    pods::PodSummary, services::ServiceSummary, volumes::PvSummary, volumes::PvcSummary,
+    KubeClient, deployments::DeploymentSummary, events::EventSummary, logs::LogLine,
+    namespaces::NamespaceSummary, nodes::NodeSummary, pods::PodSummary, services::ServiceSummary,
+    volumes::PvSummary, volumes::PvcSummary,
 };
 use crate::metrics::MetricsCollector;
 
 use super::state::UiEvent;
+use crate::error::Error;
 
 /// A batch of cluster data produced by the background worker.
 #[derive(Debug)]
 pub enum Update {
     Loading(bool),
     Error(String),
-    Namespaces(Vec<String>),
+    Namespaces(Vec<NamespaceSummary>),
     Nodes(Vec<NodeSummary>),
     Pods(Vec<PodSummary>),
     Deployments(Vec<DeploymentSummary>),
@@ -40,6 +41,7 @@ pub enum Update {
         pvs: Vec<PvSummary>,
         pvcs: Vec<PvcSummary>,
     },
+    Events(Vec<EventSummary>),
     Alerts(Vec<Alert>),
     LogLines(Vec<LogLine>),
     LogStreamEnded,
@@ -128,7 +130,7 @@ fn spawn_worker(
             tokio::select! {
                 _ = ticker.tick() => refresh_all().await,
                 command = commands.recv() => match command {
-                    Some(command) => handle_command(command).await,
+                    Some(command) => { let _ = handle_command(command).await; },
                     None => break,
                 },
             }
@@ -144,7 +146,7 @@ pub async fn refresh_all() {
 
     send_update(Update::Loading(true));
 
-    match kube.list_namespaces().await {
+    match kube.list_namespace_summaries().await {
         Ok(namespaces) => send_update(Update::Namespaces(namespaces)),
         Err(error) => send_update(Update::Error(format!("namespaces: {error}"))),
     }
@@ -170,6 +172,10 @@ pub async fn refresh_all() {
         (Ok(pvs), Ok(pvcs)) => send_update(Update::Volumes { pvs, pvcs }),
         (Err(error), _) => send_update(Update::Error(format!("volumes: {error}"))),
         (_, Err(error)) => send_update(Update::Error(format!("claims: {error}"))),
+    }
+    match kube.list_events(None).await {
+        Ok(events) => send_update(Update::Events(events)),
+        Err(error) => send_update(Update::Error(format!("events: {error}"))),
     }
 
     backend.metrics.scrape_nodes().await;
@@ -197,12 +203,12 @@ async fn evaluate_alerts() {
     send_update(Update::Alerts(backend.alerts.active_alerts().await));
 }
 
-async fn handle_command(command: UiEvent) {
+async fn handle_command(command: UiEvent) -> Result<String, Error> {
     let backend = backend();
     let result = match command {
         UiEvent::RefreshAll => {
             refresh_all().await;
-            return;
+            Ok("refreshed".into())
         }
         UiEvent::ScaleDeployment {
             namespace,
@@ -244,24 +250,39 @@ async fn handle_command(command: UiEvent) {
             container,
         } => {
             stream_logs(&namespace, &pod, container.as_deref()).await;
-            return;
+            Ok("streaming logs".into())
         }
+        UiEvent::SelectNamespace(_) => {
+            // Namespace selection is handled in the UI; nothing to do here.
+            Ok("namespace selected".into())
+        }
+        UiEvent::ListNamespaces => match backend.kube.list_namespace_summaries().await {
+            Ok(namespaces) => {
+                send_update(Update::Namespaces(namespaces));
+                Ok("listed namespaces".into())
+            }
+            Err(e) => {
+                send_update(Update::Error(format!("Failed to list namespaces: {}", e)));
+                Err(e)
+            }
+        },
         UiEvent::StopLogStream => {
             send_update(Update::LogStreamEnded);
-            return;
+            Ok("stopped log stream".into())
         }
     };
 
     match result {
         Ok(message) => {
-            info!("{message}");
+            tracing::info!("{message}");
             refresh_all().await;
         }
         Err(error) => {
-            warn!("command failed: {error}");
+            tracing::warn!("command failed: {error}");
             send_update(Update::Error(error.to_string()));
         }
     }
+    Ok("".into())
 }
 
 async fn stream_logs(namespace: &str, pod: &str, container: Option<&str>) {

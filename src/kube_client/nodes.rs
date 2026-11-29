@@ -175,13 +175,7 @@ fn node_to_summary(node: Node) -> NodeSummary {
         .map(|a| a.address.clone());
 
     // Age
-    let age_secs = node
-        .creation_timestamp()
-        .map(|ts| {
-            let now = chrono::Utc::now();
-            (now - ts.0).num_seconds()
-        })
-        .unwrap_or(0);
+    let age_secs = super::age_secs(&node);
 
     NodeSummary {
         name,
