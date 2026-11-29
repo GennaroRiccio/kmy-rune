@@ -1,7 +1,5 @@
 # kmy-rune
 
-[![Keep the Why](https://keepthewhy.com/assets/badge.svg)](https://keepthewhy.com)
-
 A Kubernetes cluster management GUI built in Rust, with a native GPU-rendered UI via the [Rune](https://github.com/anomalyco/rune) framework.
 
 ## Features
