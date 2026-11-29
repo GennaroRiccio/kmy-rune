@@ -1,0 +1,293 @@
+//! Bridge between Rune's single-threaded UI loop and the tokio worker.
+//!
+//! Rune calls `AppSpec::init` (a plain `fn`) and `AppSpec::poll` (a plain
+//! `fn`), so the handles they need live in process-wide statics installed
+//! once by [`install`] before the window opens.
+//!
+//! Data flows one way through a `std::sync::mpsc` channel: the worker sends
+//! [`Update`] values and the UI drains them in `poll`, which keeps the UI
+//! thread free of locks and `.await`s. Commands flow the other way through a
+//! tokio unbounded channel.
+
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::time::Duration;
+
+use tokio::sync::mpsc as tokio_mpsc;
+use tokio::time::MissedTickBehavior;
+use tracing::{info, warn};
+
+use crate::alerting::{Alert, AlertManager};
+use crate::config::AppConfig;
+use crate::kube_client::{
+    KubeClient, deployments::DeploymentSummary, logs::LogLine, nodes::NodeSummary,
+    pods::PodSummary, services::ServiceSummary, volumes::PvSummary, volumes::PvcSummary,
+};
+use crate::metrics::MetricsCollector;
+
+use super::state::UiEvent;
+
+/// A batch of cluster data produced by the background worker.
+#[derive(Debug)]
+pub enum Update {
+    Loading(bool),
+    Error(String),
+    Namespaces(Vec<String>),
+    Nodes(Vec<NodeSummary>),
+    Pods(Vec<PodSummary>),
+    Deployments(Vec<DeploymentSummary>),
+    Services(Vec<ServiceSummary>),
+    Volumes {
+        pvs: Vec<PvSummary>,
+        pvcs: Vec<PvcSummary>,
+    },
+    Alerts(Vec<Alert>),
+    LogLines(Vec<LogLine>),
+    LogStreamEnded,
+}
+
+/// Long-lived handles the worker and the UI share.
+pub struct Backend {
+    pub kube: Arc<KubeClient>,
+    pub metrics: Arc<MetricsCollector>,
+    pub alerts: Arc<AlertManager>,
+    pub config: AppConfig,
+}
+
+static BACKEND: OnceLock<Backend> = OnceLock::new();
+static UPDATES_TX: OnceLock<mpsc::Sender<Update>> = OnceLock::new();
+static UPDATES_RX: OnceLock<Mutex<Option<mpsc::Receiver<Update>>>> = OnceLock::new();
+static COMMANDS_TX: OnceLock<tokio_mpsc::UnboundedSender<UiEvent>> = OnceLock::new();
+
+/// Handles installed before the window opens.
+pub fn backend() -> &'static Backend {
+    BACKEND.get().expect("ui bridge installed before run()")
+}
+
+/// Sender used by UI handlers to queue a Kubernetes command.
+pub fn command_sender() -> tokio_mpsc::UnboundedSender<UiEvent> {
+    COMMANDS_TX
+        .get()
+        .expect("ui bridge installed before run()")
+        .clone()
+}
+
+/// Take the single receiver that the UI state owns.
+pub fn take_update_receiver() -> mpsc::Receiver<Update> {
+    UPDATES_RX
+        .get()
+        .expect("ui bridge installed before run()")
+        .lock()
+        .expect("update receiver lock poisoned")
+        .take()
+        .expect("update receiver taken twice")
+}
+
+fn send_update(update: Update) {
+    if let Some(tx) = UPDATES_TX.get() {
+        // A dropped receiver means the window closed; nothing left to do.
+        let _ = tx.send(update);
+    }
+}
+
+/// Install the bridge and start the refresh worker on `handle`.
+///
+/// The receiver the UI state drains is taken later with
+/// [`take_update_receiver`] from `AppSpec::init`. Panics if called twice.
+pub fn install(backend: Backend, handle: &tokio::runtime::Handle) {
+    let (updates_tx, updates_rx) = mpsc::channel();
+    let (commands_tx, commands_rx) = tokio_mpsc::unbounded_channel();
+
+    UPDATES_TX
+        .set(updates_tx)
+        .unwrap_or_else(|_| panic!("ui bridge installed twice"));
+    UPDATES_RX
+        .set(Mutex::new(Some(updates_rx)))
+        .unwrap_or_else(|_| panic!("ui bridge installed twice"));
+    COMMANDS_TX
+        .set(commands_tx)
+        .unwrap_or_else(|_| panic!("ui bridge installed twice"));
+    BACKEND
+        .set(backend)
+        .unwrap_or_else(|_| panic!("ui bridge installed twice"));
+
+    spawn_worker(handle, commands_rx);
+}
+
+fn spawn_worker(
+    handle: &tokio::runtime::Handle,
+    mut commands: tokio_mpsc::UnboundedReceiver<UiEvent>,
+) {
+    handle.spawn(async move {
+        refresh_all().await;
+
+        let refresh = backend().config.ui.refresh_interval_secs.max(5);
+        let mut ticker = tokio::time::interval(Duration::from_secs(refresh));
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => refresh_all().await,
+                command = commands.recv() => match command {
+                    Some(command) => handle_command(command).await,
+                    None => break,
+                },
+            }
+        }
+    });
+}
+
+/// Fetch every resource list and push the results to the UI.
+pub async fn refresh_all() {
+    let backend = backend();
+    let kube = backend.kube.clone();
+    let namespace = backend.config.kubernetes.default_namespace.clone();
+
+    send_update(Update::Loading(true));
+
+    match kube.list_namespaces().await {
+        Ok(namespaces) => send_update(Update::Namespaces(namespaces)),
+        Err(error) => send_update(Update::Error(format!("namespaces: {error}"))),
+    }
+    match kube.list_nodes().await {
+        Ok(nodes) => send_update(Update::Nodes(nodes)),
+        Err(error) => send_update(Update::Error(format!("nodes: {error}"))),
+    }
+    match kube.list_pods(None, None).await {
+        Ok(pods) => send_update(Update::Pods(pods)),
+        Err(error) => send_update(Update::Error(format!("pods: {error}"))),
+    }
+    match kube.list_deployments(None).await {
+        Ok(deployments) => send_update(Update::Deployments(deployments)),
+        Err(error) => send_update(Update::Error(format!("deployments: {error}"))),
+    }
+    match kube.list_services(None).await {
+        Ok(services) => send_update(Update::Services(services)),
+        Err(error) => send_update(Update::Error(format!("services: {error}"))),
+    }
+    let pvs = kube.list_persistent_volumes().await;
+    let pvcs = kube.list_pvcs(None).await;
+    match (pvs, pvcs) {
+        (Ok(pvs), Ok(pvcs)) => send_update(Update::Volumes { pvs, pvcs }),
+        (Err(error), _) => send_update(Update::Error(format!("volumes: {error}"))),
+        (_, Err(error)) => send_update(Update::Error(format!("claims: {error}"))),
+    }
+
+    backend.metrics.scrape_nodes().await;
+    backend.metrics.scrape_pods(Some(&namespace)).await;
+
+    evaluate_alerts().await;
+    send_update(Update::Loading(false));
+}
+
+async fn evaluate_alerts() {
+    let backend = backend();
+    if !backend.config.alerting.enabled {
+        return;
+    }
+
+    let pods = backend.kube.list_pods(None, None).await.unwrap_or_default();
+    let nodes = backend.kube.list_nodes().await.unwrap_or_default();
+    let deployments = backend
+        .kube
+        .list_deployments(None)
+        .await
+        .unwrap_or_default();
+
+    backend.alerts.evaluate(&pods, &nodes, &deployments).await;
+    send_update(Update::Alerts(backend.alerts.active_alerts().await));
+}
+
+async fn handle_command(command: UiEvent) {
+    let backend = backend();
+    let result = match command {
+        UiEvent::RefreshAll => {
+            refresh_all().await;
+            return;
+        }
+        UiEvent::ScaleDeployment {
+            namespace,
+            name,
+            replicas,
+        } => backend
+            .kube
+            .scale_deployment(&namespace, &name, replicas)
+            .await
+            .map(|()| format!("scaled {namespace}/{name} to {replicas}")),
+        UiEvent::RestartDeployment { namespace, name } => backend
+            .kube
+            .restart_deployment(&namespace, &name)
+            .await
+            .map(|()| format!("restarted {namespace}/{name}")),
+        UiEvent::DeletePod { namespace, name } => backend
+            .kube
+            .delete_pod(&namespace, &name)
+            .await
+            .map(|()| format!("deleted {namespace}/{name}")),
+        UiEvent::CordonNode { name } => backend
+            .kube
+            .cordon_node(&name)
+            .await
+            .map(|()| format!("cordoned {name}")),
+        UiEvent::UncordonNode { name } => backend
+            .kube
+            .uncordon_node(&name)
+            .await
+            .map(|()| format!("uncordoned {name}")),
+        UiEvent::ApplyManifest { namespace, yaml } => backend
+            .kube
+            .apply_deployment(&namespace, &yaml)
+            .await
+            .map(|_| format!("applied manifest in {namespace}")),
+        UiEvent::StreamLogs {
+            namespace,
+            pod,
+            container,
+        } => {
+            stream_logs(&namespace, &pod, container.as_deref()).await;
+            return;
+        }
+        UiEvent::StopLogStream => {
+            send_update(Update::LogStreamEnded);
+            return;
+        }
+    };
+
+    match result {
+        Ok(message) => {
+            info!("{message}");
+            refresh_all().await;
+        }
+        Err(error) => {
+            warn!("command failed: {error}");
+            send_update(Update::Error(error.to_string()));
+        }
+    }
+}
+
+async fn stream_logs(namespace: &str, pod: &str, container: Option<&str>) {
+    let backend = backend();
+    let mut receiver = match backend
+        .kube
+        .stream_pod_logs(namespace, pod, container)
+        .await
+    {
+        Ok(receiver) => receiver,
+        Err(error) => {
+            send_update(Update::Error(format!("logs: {error}")));
+            return;
+        }
+    };
+
+    // Forward lines in batches so a busy log costs a few UI polls, not one each.
+    let mut batch = Vec::with_capacity(64);
+    while let Some(line) = receiver.recv().await {
+        batch.push(line);
+        if batch.len() >= 64 {
+            send_update(Update::LogLines(std::mem::take(&mut batch)));
+        }
+    }
+    if !batch.is_empty() {
+        send_update(Update::LogLines(batch));
+    }
+    send_update(Update::LogStreamEnded);
+}

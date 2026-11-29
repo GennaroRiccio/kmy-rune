@@ -1,0 +1,84 @@
+[package]
+name = "kmy-rune"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "kmy-rune"
+path = "src/main.rs"
+
+[lib]
+name = "kmy_rune"
+path = "src/lib.rs"
+
+[dependencies]
+# Kubernetes client
+kube = { version = "0.95", features = ["derive", "runtime", "client"] }
+kube-runtime = "0.95"
+k8s-openapi = { version = "0.23", features = ["v1_31"] }
+
+# Async runtime
+tokio = { version = "1", features = ["full"] }
+futures = "0.3"
+
+# HTTP client (for webhook/slack notifications)
+reqwest = { version = "0.12", features = ["json"] }
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+
+# Config
+figment = { version = "0.10", features = ["toml", "env"] }
+
+# Error handling
+thiserror = "2"
+anyhow = "1"
+
+# Logging/tracing
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
+tracing-appender = "0.2"
+
+# CLI
+clap = { version = "4", features = ["derive", "env"] }
+
+# Utilities
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "fast-rng"] }
+bytes = "1"
+http = "1"
+parking_lot = "0.12"
+dashmap = "6"
+tempfile = "3"
+
+# UI - Rune
+# Pinned to a dev rev; every Rune line and every [patch.crates-io] entry must
+# use the same URL and rev. Bump by reading Rune's root Cargo.toml at the new
+# rev: https://github.com/anomalyco/rune/blob/dev/crates/rune/README.md#depending-on-rune
+rune = { git = "https://github.com/anomalyco/rune", rev = "bc988927d56c11558a51364d8399b8f5767e6955" }
+
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "bc988927d56c11558a51364d8399b8f5767e6955" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "bc988927d56c11558a51364d8399b8f5767e6955" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "bc988927d56c11558a51364d8399b8f5767e6955" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "bc988927d56c11558a51364d8399b8f5767e6955" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "bc988927d56c11558a51364d8399b8f5767e6955" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "bc988927d56c11558a51364d8399b8f5767e6955" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "bc988927d56c11558a51364d8399b8f5767e6955" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "bc988927d56c11558a51364d8399b8f5767e6955" }
+
+[dev-dependencies]
+tokio-test = "0.4"
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dev.package."*"]
+opt-level = 3

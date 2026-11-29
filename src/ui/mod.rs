@@ -1,0 +1,78 @@
+//! UI root: Rune app wiring and the bridge to the tokio worker.
+
+pub mod bridge;
+pub mod components;
+pub mod state;
+pub mod theme;
+pub mod views;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Result;
+use rune::{AppSpec, Tx};
+
+use crate::alerting::AlertManager;
+use crate::config::{AppConfig, ThemeMode};
+use crate::kube_client::KubeClient;
+use crate::metrics::MetricsCollector;
+
+use bridge::Backend;
+use state::AppState;
+
+/// Open the Rune window and run until it closes.
+///
+/// `runtime` is kept alive for the whole call: the refresh worker runs on it,
+/// while the UI itself is single-threaded on this (the main) thread.
+pub fn run(
+    kube: Arc<KubeClient>,
+    metrics: Arc<MetricsCollector>,
+    alerts: Arc<AlertManager>,
+    config: AppConfig,
+    runtime: tokio::runtime::Runtime,
+) -> Result<()> {
+    let size = (config.ui.window_width, config.ui.window_height);
+    // `AppSpec::title` is `&'static str`; the title is configured once per process.
+    let title: &'static str = Box::leak(config.ui.window_title.clone().into_boxed_str());
+
+    bridge::install(
+        Backend {
+            kube,
+            metrics,
+            alerts,
+            config,
+        },
+        runtime.handle(),
+    );
+
+    let _runtime = runtime;
+    rune::run(AppSpec {
+        poll: Some(poll),
+        ..AppSpec::new(title, size, init_state, views::root_view)
+    });
+
+    Ok(())
+}
+
+/// Build the UI state once, before the first frame.
+fn init_state() -> AppState {
+    let backend = bridge::backend();
+    AppState::new(
+        backend.kube.clone(),
+        backend.metrics.clone(),
+        backend.alerts.clone(),
+        bridge::take_update_receiver(),
+        bridge::command_sender(),
+        backend.config.ui.theme != ThemeMode::Light,
+    )
+}
+
+/// Drain worker updates at the start of every frame.
+///
+/// The wake timer is what keeps the UI responsive while the window is idle:
+/// without it, nothing would run until the next pointer move.
+fn poll(state: &mut AppState, _clock: f64, tx: &mut Tx) -> bool {
+    let changed = state.drain_updates();
+    tx.wake_after(Duration::from_millis(300));
+    changed
+}

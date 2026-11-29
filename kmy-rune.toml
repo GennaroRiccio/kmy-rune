@@ -1,0 +1,27 @@
+[kubernetes]
+default_namespace = "default"
+context = "my-context"
+request_timeout_secs = 30
+
+[ui]
+window_width = 1400
+window_height = 900
+theme = "dark"
+refresh_interval_secs = 30
+window_title = "kmy-rune"
+
+[alerting]
+enabled = true
+check_interval_secs = 60
+
+[[alerting.notifications]]
+name = "slack-ops"
+type = "slack"
+config = { webhook_url = "https://hooks.slack.com/..." }
+
+[[alerting.rules]]
+name = "pod-crashloop"
+resource_type = "Pod"
+condition = "phase == CrashLoopBackOff"
+severity = "critical"
+channels = ["slack-ops"]

@@ -1,0 +1,426 @@
+//! Configuration management for kmy-rune.
+
+use std::path::{Path, PathBuf};
+
+use figment::{
+    Figment,
+    providers::{Env, Format, Toml},
+};
+use serde::{Deserialize, Serialize};
+use tracing::info;
+
+use crate::error::{Error, Result as KmyResult};
+
+/// Main application configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppConfig {
+    /// Kubernetes configuration
+    #[serde(default)]
+    pub kubernetes: KubernetesConfig,
+
+    /// UI configuration
+    #[serde(default)]
+    pub ui: UiConfig,
+
+    /// Metrics configuration
+    #[serde(default)]
+    pub metrics: MetricsConfig,
+
+    /// Alerting configuration
+    #[serde(default)]
+    pub alerting: AlertingConfig,
+
+    /// Logging configuration
+    #[serde(default)]
+    pub logging: LoggingConfig,
+}
+
+/// Kubernetes connection configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KubernetesConfig {
+    /// Path to kubeconfig file (optional, uses default locations if not set)
+    pub kubeconfig_path: Option<PathBuf>,
+
+    /// Context to use from kubeconfig
+    pub context: Option<String>,
+
+    /// Namespace to operate in (default: "default")
+    pub default_namespace: String,
+
+    /// Request timeout in seconds
+    #[serde(default = "default_request_timeout")]
+    pub request_timeout_secs: u64,
+
+    /// Enable impersonation for RBAC testing
+    pub impersonate_user: Option<String>,
+}
+
+/// UI configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiConfig {
+    /// Window title
+    #[serde(default = "default_window_title")]
+    pub window_title: String,
+
+    /// Initial window width
+    #[serde(default = "default_window_width")]
+    pub window_width: f32,
+
+    /// Initial window height
+    #[serde(default = "default_window_height")]
+    pub window_height: f32,
+
+    /// Theme mode
+    #[serde(default)]
+    pub theme: ThemeMode,
+
+    /// Refresh interval for resource lists (seconds)
+    #[serde(default = "default_refresh_interval")]
+    pub refresh_interval_secs: u64,
+
+    /// Enable animations
+    #[serde(default = "default_true")]
+    pub animations_enabled: bool,
+
+    /// Show resource age
+    #[serde(default = "default_true")]
+    pub show_resource_age: bool,
+}
+
+/// Theme mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+/// Metrics configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MetricsConfig {
+    /// Enable Prometheus metrics endpoint
+    #[serde(default)]
+    pub enabled: bool,
+
+    /// Port for metrics endpoint
+    #[serde(default = "default_metrics_port")]
+    pub port: u16,
+
+    /// Scrape interval in seconds
+    #[serde(default = "default_scrape_interval")]
+    pub scrape_interval_secs: u64,
+
+    /// Retention period for in-memory metrics
+    #[serde(default = "default_retention")]
+    pub retention_secs: u64,
+}
+
+/// Alerting configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AlertingConfig {
+    /// Enable alerting
+    #[serde(default)]
+    pub enabled: bool,
+
+    /// Check interval in seconds
+    #[serde(default = "default_alert_check_interval")]
+    pub check_interval_secs: u64,
+
+    /// Notification channels
+    pub notifications: Vec<NotificationChannel>,
+
+    /// Alert rules
+    pub rules: Vec<AlertRule>,
+}
+
+/// Notification channel configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotificationChannel {
+    /// Channel name
+    pub name: String,
+
+    /// Channel type
+    #[serde(rename = "type")]
+    pub channel_type: NotificationType,
+
+    /// Configuration specific to the channel type
+    pub config: serde_json::Value,
+}
+
+/// Notification channel types.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum NotificationType {
+    Desktop,
+    Webhook,
+    Email,
+    Slack,
+}
+
+/// Alert rule configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AlertRule {
+    /// Rule name
+    pub name: String,
+
+    /// Resource type to monitor
+    pub resource_type: String,
+
+    /// Namespace selector (empty = all)
+    pub namespace: Option<String>,
+
+    /// Label selector
+    pub selector: Option<String>,
+
+    /// Condition expression (e.g., "cpu > 80", "restarts > 5")
+    pub condition: String,
+
+    /// Severity level
+    #[serde(default = "default_severity")]
+    pub severity: AlertSeverity,
+
+    /// Cooldown period in seconds
+    #[serde(default = "default_cooldown")]
+    pub cooldown_secs: u64,
+
+    /// Notification channels to use
+    pub channels: Vec<String>,
+}
+
+/// Alert severity levels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AlertSeverity {
+    Info,
+    Warning,
+    Critical,
+}
+
+/// Logging configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoggingConfig {
+    /// Log level
+    #[serde(default = "default_log_level")]
+    pub level: String,
+
+    /// Log format
+    #[serde(default = "default_log_format")]
+    pub format: LogFormat,
+
+    /// Log file path (optional)
+    pub file: Option<PathBuf>,
+
+    /// Enable file rotation
+    #[serde(default = "default_true")]
+    pub rotation: bool,
+}
+
+/// Log format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    Text,
+    Json,
+}
+
+fn default_request_timeout() -> u64 {
+    30
+}
+
+fn default_window_title() -> String {
+    "kmy-rune — Kubernetes Manager".to_string()
+}
+
+fn default_window_width() -> f32 {
+    1400.0
+}
+
+fn default_window_height() -> f32 {
+    900.0
+}
+
+fn default_refresh_interval() -> u64 {
+    30
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_metrics_port() -> u16 {
+    9090
+}
+
+fn default_scrape_interval() -> u64 {
+    15
+}
+
+fn default_retention() -> u64 {
+    3600
+}
+
+fn default_alert_check_interval() -> u64 {
+    60
+}
+
+fn default_severity() -> AlertSeverity {
+    AlertSeverity::Warning
+}
+
+fn default_cooldown() -> u64 {
+    300
+}
+
+fn default_log_level() -> String {
+    "info".to_string()
+}
+
+fn default_log_format() -> LogFormat {
+    LogFormat::Text
+}
+
+impl AppConfig {
+    /// Load configuration from file and environment.
+    pub fn load(
+        config_path: Option<PathBuf>,
+        kubeconfig_override: Option<PathBuf>,
+    ) -> KmyResult<Self> {
+        let mut figment = Figment::new()
+            .merge(Toml::file("kmy-rune.toml").nested())
+            .merge(Env::prefixed("KMY_RUNE_").global());
+
+        if let Some(path) = config_path {
+            figment = figment.merge(Toml::file(path).nested());
+        }
+
+        let mut config: AppConfig = figment.extract().map_err(Error::Config)?;
+
+        // Apply kubeconfig override
+        if let Some(path) = kubeconfig_override {
+            config.kubernetes.kubeconfig_path = Some(path);
+        }
+
+        // Set defaults for optional fields
+        if config.kubernetes.default_namespace.is_empty() {
+            config.kubernetes.default_namespace = "default".to_string();
+        }
+
+        info!("Configuration loaded successfully");
+        Ok(config)
+    }
+
+    /// Get the effective kubeconfig path.
+    pub fn kubeconfig_path(&self) -> Option<&Path> {
+        self.kubernetes.kubeconfig_path.as_deref()
+    }
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            kubernetes: KubernetesConfig::default(),
+            ui: UiConfig::default(),
+            metrics: MetricsConfig::default(),
+            alerting: AlertingConfig::default(),
+            logging: LoggingConfig::default(),
+        }
+    }
+}
+
+impl Default for KubernetesConfig {
+    fn default() -> Self {
+        Self {
+            kubeconfig_path: None,
+            context: None,
+            default_namespace: "default".to_string(),
+            request_timeout_secs: default_request_timeout(),
+            impersonate_user: None,
+        }
+    }
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            window_title: default_window_title(),
+            window_width: default_window_width(),
+            window_height: default_window_height(),
+            theme: ThemeMode::default(),
+            refresh_interval_secs: default_refresh_interval(),
+            animations_enabled: default_true(),
+            show_resource_age: default_true(),
+        }
+    }
+}
+
+impl Default for MetricsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: default_metrics_port(),
+            scrape_interval_secs: default_scrape_interval(),
+            retention_secs: default_retention(),
+        }
+    }
+}
+
+impl Default for AlertingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            check_interval_secs: default_alert_check_interval(),
+            notifications: Vec::new(),
+            rules: Vec::new(),
+        }
+    }
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self {
+            level: default_log_level(),
+            format: default_log_format(),
+            file: None,
+            rotation: default_true(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use tempfile::NamedTempFile;
+
+    #[test]
+    fn test_default_config() {
+        let config = AppConfig::default();
+        assert_eq!(config.kubernetes.default_namespace, "default");
+        assert_eq!(config.ui.window_width, 1400.0);
+    }
+
+    #[test]
+    fn test_config_from_file() {
+        let toml = r#"
+            [kubernetes]
+            default_namespace = "production"
+            request_timeout_secs = 60
+
+            [ui]
+            window_width = 1600
+            theme = "dark"
+        "#;
+
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(toml.as_bytes()).unwrap();
+        file.flush().unwrap();
+
+        let config = AppConfig::load(Some(file.path().to_path_buf()), None).unwrap();
+        assert_eq!(config.kubernetes.default_namespace, "production");
+        assert_eq!(config.kubernetes.request_timeout_secs, 60);
+        assert_eq!(config.ui.window_width, 1600.0);
+        assert_eq!(config.ui.theme, ThemeMode::Dark);
+    }
+}

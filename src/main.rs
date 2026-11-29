@@ -1,0 +1,60 @@
+//! kmy-rune — Kubernetes Cluster Management Application
+//!
+//! Entry point for the native GUI application.
+
+use std::path::PathBuf;
+
+use anyhow::Result;
+use clap::Parser;
+use kmy_rune::{config::AppConfig, run};
+use tracing_subscriber::{EnvFilter, Layer, fmt, layer::SubscriberExt, util::SubscriberInitExt};
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "kmy-rune",
+    version,
+    about = "Kubernetes Cluster Management GUI"
+)]
+struct Args {
+    /// Path to kubeconfig file
+    #[arg(long, env = "KUBECONFIG")]
+    kubeconfig: Option<PathBuf>,
+
+    /// Path to config file
+    #[arg(short, long, env = "KMY_RUNE_CONFIG")]
+    config: Option<PathBuf>,
+
+    /// Log level
+    #[arg(long, default_value = "info", env = "RUST_LOG")]
+    log_level: String,
+
+    /// Enable JSON logging
+    #[arg(long)]
+    json_logs: bool,
+}
+
+fn main() -> Result<()> {
+    let args = Args::parse();
+
+    // Initialize tracing
+    let fmt_layer = if args.json_logs {
+        fmt::layer().json().boxed()
+    } else {
+        fmt::layer().pretty().boxed()
+    };
+
+    tracing_subscriber::registry()
+        .with(EnvFilter::new(&args.log_level))
+        .with(fmt_layer)
+        .init();
+
+    tracing::info!("Starting kmy-rune");
+
+    // Load configuration
+    let config = AppConfig::load(args.config, args.kubeconfig)?;
+
+    // Run the application (blocks on the Rune event loop).
+    run(config)?;
+
+    Ok(())
+}

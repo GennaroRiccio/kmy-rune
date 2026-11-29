@@ -1,0 +1,64 @@
+//! Kubernetes client abstraction layer.
+//!
+//! Wraps `kube-rs` to provide domain-specific methods for the UI.
+
+pub mod deployments;
+pub mod logs;
+pub mod namespaces;
+pub mod nodes;
+pub mod pods;
+pub mod services;
+pub mod volumes;
+
+use kube::{Client, Config};
+use tracing::info;
+
+use crate::error::{Error, Result as KmyResult};
+
+/// Wraps the kube Client with domain-level helpers.
+#[derive(Clone)]
+pub struct KubeClient {
+    client: Client,
+}
+
+impl KubeClient {
+    /// Connect to Kubernetes using optional kubeconfig path.
+    ///
+    /// Falls back to in-cluster config, then to `~/.kube/config`.
+    pub async fn new(kubeconfig_path: Option<std::path::PathBuf>) -> KmyResult<Self> {
+        let config = if let Some(path) = kubeconfig_path {
+            let kubeconfig = kube::config::Kubeconfig::read_from(path)
+                .map_err(|e| Error::Internal(e.to_string()))?;
+            Config::from_custom_kubeconfig(kubeconfig, &Default::default())
+                .await
+                .map_err(|e| Error::Internal(e.to_string()))?
+        } else {
+            Config::infer()
+                .await
+                .map_err(|e| Error::Internal(e.to_string()))?
+        };
+
+        let client = Client::try_from(config)?;
+        info!("Connected to Kubernetes cluster");
+        Ok(Self { client })
+    }
+
+    /// Test that the cluster is reachable.
+    pub async fn health_check(&self) -> KmyResult<()> {
+        self.client
+            .apiserver_version()
+            .await
+            .map_err(Error::KubeClient)?;
+        Ok(())
+    }
+
+    /// Return a reference to the underlying kube client.
+    pub(crate) fn client(&self) -> &Client {
+        &self.client
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Integration tests require a running cluster; skip in CI unless KUBECONFIG is set.
+}
