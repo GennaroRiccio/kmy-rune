@@ -4,6 +4,7 @@
 //! built with the Rune UI framework.
 
 pub mod alerting;
+pub mod app_logs;
 pub mod config;
 pub mod error;
 pub mod kube_client;

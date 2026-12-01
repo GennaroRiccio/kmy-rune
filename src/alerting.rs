@@ -24,6 +24,15 @@ pub struct Alert {
     pub resolved_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
+/// The resource an alert refers to, plus the rule that matched it.
+#[derive(Debug)]
+pub struct AlertTarget<'a> {
+    pub rule_name: &'a str,
+    pub resource_type: &'a str,
+    pub resource_name: &'a str,
+    pub namespace: Option<&'a str>,
+}
+
 /// Manages alert evaluation and notification dispatch.
 pub struct AlertManager {
     config: AlertingConfig,
@@ -51,21 +60,18 @@ impl AlertManager {
     #[instrument(skip(self))]
     pub async fn fire(
         &self,
-        rule_name: &str,
-        resource_type: &str,
-        resource_name: &str,
-        namespace: Option<&str>,
+        target: AlertTarget<'_>,
         message: &str,
         severity: AlertSeverity,
         cooldown_secs: u64,
     ) {
-        let key = format!("{rule_name}/{resource_name}");
+        let key = format!("{}/{}", target.rule_name, target.resource_name);
         {
             let cd = self.cooldowns.read().await;
-            if let Some(last) = cd.get(&key) {
-                if last.elapsed() < Duration::from_secs(cooldown_secs) {
-                    return; // Still in cooldown.
-                }
+            if let Some(last) = cd.get(&key)
+                && last.elapsed() < Duration::from_secs(cooldown_secs)
+            {
+                return; // Still in cooldown.
             }
         }
 
@@ -77,10 +83,10 @@ impl AlertManager {
 
         let alert = Alert {
             id: uuid::Uuid::new_v4().to_string(),
-            rule_name: rule_name.to_string(),
-            resource_type: resource_type.to_string(),
-            resource_name: resource_name.to_string(),
-            namespace: namespace.map(str::to_string),
+            rule_name: target.rule_name.to_string(),
+            resource_type: target.resource_type.to_string(),
+            resource_name: target.resource_name.to_string(),
+            namespace: target.namespace.map(str::to_string),
             message: message.to_string(),
             severity,
             fired_at: chrono::Utc::now(),
@@ -88,8 +94,8 @@ impl AlertManager {
         };
 
         info!(
-            rule = rule_name,
-            resource = resource_name,
+            rule = target.rule_name,
+            resource = target.resource_name,
             ?severity,
             "Alert fired"
         );
@@ -140,10 +146,12 @@ impl AlertManager {
                         ];
                         if condition_matches(&rule.condition, &numbers, &texts) {
                             self.fire(
-                                &rule.name,
-                                "Pod",
-                                &pod.name,
-                                Some(&pod.namespace),
+                                AlertTarget {
+                                    rule_name: &rule.name,
+                                    resource_type: "Pod",
+                                    resource_name: &pod.name,
+                                    namespace: Some(&pod.namespace),
+                                },
                                 &format!(
                                     "pod {} matches `{}` ({} restarts, phase {})",
                                     pod.name, rule.condition, pod.restarts, phase
@@ -167,10 +175,12 @@ impl AlertManager {
                         let texts = [("status", status), ("name", node.name.as_str())];
                         if condition_matches(&rule.condition, &numbers, &texts) {
                             self.fire(
-                                &rule.name,
-                                "Node",
-                                &node.name,
-                                None,
+                                AlertTarget {
+                                    rule_name: &rule.name,
+                                    resource_type: "Node",
+                                    resource_name: &node.name,
+                                    namespace: None,
+                                },
                                 &format!("node {} is {} (`{}`)", node.name, status, rule.condition),
                                 rule.severity,
                                 rule.cooldown_secs,
@@ -194,10 +204,12 @@ impl AlertManager {
                         let texts = [("name", deployment.name.as_str())];
                         if condition_matches(&rule.condition, &numbers, &texts) {
                             self.fire(
-                                &rule.name,
-                                "Deployment",
-                                &deployment.name,
-                                Some(&deployment.namespace),
+                                AlertTarget {
+                                    rule_name: &rule.name,
+                                    resource_type: "Deployment",
+                                    resource_name: &deployment.name,
+                                    namespace: Some(&deployment.namespace),
+                                },
                                 &format!(
                                     "deployment {} matches `{}` ({}/{} ready)",
                                     deployment.name,

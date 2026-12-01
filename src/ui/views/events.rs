@@ -161,7 +161,11 @@ fn event_detail(event: &EventSummary, t: &tok::Theme) -> El {
                     .items_center()
                     .gap(tok::space::S3)
                     .child(pill(label, color))
-                    .child(text(event.reason.clone()).font(type_::SECTION).color(t.text))
+                    .child(
+                        text(event.reason.clone())
+                            .font(type_::SECTION)
+                            .color(t.text),
+                    )
                     .child(
                         text(event.object.clone())
                             .font(type_::BODY)

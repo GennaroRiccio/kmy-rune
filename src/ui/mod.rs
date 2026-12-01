@@ -49,6 +49,10 @@ pub fn run(
     let _runtime = runtime;
     rune::run(AppSpec {
         poll: Some(poll),
+        // Ship Inter and IBM Plex Mono with the binary so the typography matches
+        // the design system instead of depending on system fonts.
+        fonts: rune_theme_opencode::FONTS,
+        families: rune_theme_opencode::FAMILIES,
         ..AppSpec::new(title, size, init_state, views::root_view)
     });
 
@@ -58,15 +62,22 @@ pub fn run(
 /// Build the UI state once, before the first frame.
 fn init_state() -> AppState {
     let backend = bridge::backend();
+    // A theme chosen at runtime wins over the config file.
+    let dark = match crate::config::load_theme_preference() {
+        Some(ThemeMode::Light) => false,
+        Some(_) => true,
+        None => backend.config.ui.theme != ThemeMode::Light,
+    };
     let mut state = AppState::new(
         backend.kube.clone(),
         backend.metrics.clone(),
         backend.alerts.clone(),
         bridge::take_update_receiver(),
         bridge::command_sender(),
-        backend.config.ui.theme != ThemeMode::Light,
+        dark,
     );
     state.app_title = crate::config::format_title_with_version(&backend.config.ui.window_title);
+    state.theme_state_path = crate::config::ui_state_path();
     state
 }
 
@@ -75,7 +86,16 @@ fn init_state() -> AppState {
 /// The wake timer is what keeps the UI responsive while the window is idle:
 /// without it, nothing would run until the next pointer move.
 fn poll(state: &mut AppState, _clock: f64, tx: &mut Tx) -> bool {
-    let changed = state.drain_updates();
+    let mut changed = state.drain_updates();
+
+    // The tracing layer writes to a global buffer; copy it in when it moved.
+    let revision = crate::app_logs::revision();
+    if revision != state.app_logs_rev {
+        state.app_logs_rev = revision;
+        state.app_log_lines = crate::app_logs::snapshot();
+        changed = true;
+    }
+
     tx.wake_after(Duration::from_millis(300));
     changed
 }

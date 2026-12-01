@@ -8,13 +8,18 @@ use thiserror::Error;
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Main error type for the application.
+///
+/// The two foreign error types are boxed: `figment::Error` alone is 208 bytes,
+/// which made every `Result<T, Error>` in the app carry that weight by value
+/// (`clippy::result_large_err`). Boxing keeps `Error` small at the cost of one
+/// allocation on the error path, which is the right trade for this program.
 #[derive(Error, Debug)]
 pub enum Error {
     #[error("Kubernetes client error: {0}")]
-    KubeClient(#[from] kube::Error),
+    KubeClient(Box<kube::Error>),
 
     #[error("Configuration error: {0}")]
-    Config(#[from] figment::Error),
+    Config(Box<figment::Error>),
 
     #[error("Serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
@@ -45,6 +50,18 @@ pub enum Error {
 
     #[error("Internal error: {0}")]
     Internal(String),
+}
+
+impl From<kube::Error> for Error {
+    fn from(error: kube::Error) -> Self {
+        Self::KubeClient(Box::new(error))
+    }
+}
+
+impl From<figment::Error> for Error {
+    fn from(error: figment::Error) -> Self {
+        Self::Config(Box::new(error))
+    }
 }
 
 /// Trait for converting domain errors to user-facing messages.

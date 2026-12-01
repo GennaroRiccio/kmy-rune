@@ -22,7 +22,7 @@ use crate::kube_client::{
     namespaces::NamespaceSummary, nodes::NodeSummary, pods::PodSummary, services::ServiceSummary,
     volumes::PvSummary, volumes::PvcSummary,
 };
-use crate::metrics::MetricsCollector;
+use crate::metrics::{MetricsCollector, MetricsSnapshot};
 
 use super::state::UiEvent;
 use crate::error::Error;
@@ -43,8 +43,19 @@ pub enum Update {
     },
     Events(Vec<EventSummary>),
     Alerts(Vec<Alert>),
+    Metrics(MetricsSnapshot),
+    /// A manifest failed to apply; carries the text so the editor can reopen.
+    ManifestError {
+        namespace: String,
+        yaml: String,
+        message: String,
+    },
     LogLines(Vec<LogLine>),
     LogStreamEnded,
+    /// Content of a file read from inside a container.
+    ContainerFile(String),
+    /// That read failed (missing file, no shell in the image, …).
+    ContainerFileError(String),
 }
 
 /// Long-lived handles the worker and the UI share.
@@ -59,6 +70,9 @@ static BACKEND: OnceLock<Backend> = OnceLock::new();
 static UPDATES_TX: OnceLock<mpsc::Sender<Update>> = OnceLock::new();
 static UPDATES_RX: OnceLock<Mutex<Option<mpsc::Receiver<Update>>>> = OnceLock::new();
 static COMMANDS_TX: OnceLock<tokio_mpsc::UnboundedSender<UiEvent>> = OnceLock::new();
+/// Dropping this sender cancels the running log stream.
+static LOG_STREAM_CANCEL: OnceLock<tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>> =
+    OnceLock::new();
 
 /// Handles installed before the window opens.
 pub fn backend() -> &'static Backend {
@@ -89,6 +103,17 @@ fn send_update(update: Update) {
         // A dropped receiver means the window closed; nothing left to do.
         let _ = tx.send(update);
     }
+}
+
+fn stream_cancel_slot() -> &'static tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>> {
+    LOG_STREAM_CANCEL.get_or_init(|| tokio::sync::Mutex::new(None))
+}
+
+/// Stop the current log stream, if any.
+async fn cancel_log_stream() {
+    let mut slot = stream_cancel_slot().lock().await;
+    // Dropping the sender wakes the `select!` inside `stream_logs`.
+    let _ = slot.take();
 }
 
 /// Install the bridge and start the refresh worker on `handle`.
@@ -142,7 +167,6 @@ fn spawn_worker(
 pub async fn refresh_all() {
     let backend = backend();
     let kube = backend.kube.clone();
-    let namespace = backend.config.kubernetes.default_namespace.clone();
 
     send_update(Update::Loading(true));
 
@@ -179,7 +203,10 @@ pub async fn refresh_all() {
     }
 
     backend.metrics.scrape_nodes().await;
-    backend.metrics.scrape_pods(Some(&namespace)).await;
+    // Scrape every namespace so the metrics view is cluster-wide, not just the
+    // configured default namespace.
+    backend.metrics.scrape_pods(None).await;
+    send_update(Update::Metrics(backend.metrics.snapshot().await));
 
     evaluate_alerts().await;
     send_update(Update::Loading(false));
@@ -239,36 +266,62 @@ async fn handle_command(command: UiEvent) -> Result<String, Error> {
             .uncordon_node(&name)
             .await
             .map(|()| format!("uncordoned {name}")),
-        UiEvent::ApplyManifest { namespace, yaml } => backend
-            .kube
-            .apply_deployment(&namespace, &yaml)
-            .await
-            .map(|_| format!("applied manifest in {namespace}")),
+        UiEvent::ApplyManifest { namespace, yaml } => {
+            match backend.kube.apply_deployment(&namespace, &yaml).await {
+                Ok(_) => Ok(format!("applied manifest in {namespace}")),
+                Err(error) => {
+                    // Hand the manifest back so the editor reopens with the
+                    // error inline instead of losing the user's text.
+                    tracing::warn!("apply failed in {namespace}: {error}");
+                    send_update(Update::ManifestError {
+                        namespace,
+                        yaml,
+                        message: error.to_string(),
+                    });
+                    return Ok("".into());
+                }
+            }
+        }
         UiEvent::StreamLogs {
             namespace,
             pod,
             container,
+            previous,
         } => {
-            stream_logs(&namespace, &pod, container.as_deref()).await;
-            Ok("streaming logs".into())
+            // Stream in the background: the command loop must stay free to
+            // handle StopLogStream (and a container switch) while following.
+            tokio::spawn(async move {
+                stream_logs(&namespace, &pod, container.as_deref(), previous).await;
+            });
+            return Ok("streaming logs".into());
         }
-        UiEvent::SelectNamespace(_) => {
-            // Namespace selection is handled in the UI; nothing to do here.
-            Ok("namespace selected".into())
+        UiEvent::ReadContainerFile {
+            namespace,
+            pod,
+            container,
+            path,
+        } => {
+            match backend
+                .kube
+                .read_container_file(&namespace, &pod, &container, &path)
+                .await
+            {
+                Ok(content) => {
+                    send_update(Update::ContainerFile(content));
+                    return Ok("".into());
+                }
+                Err(error) => {
+                    // A failed read must not trigger a cluster refresh: it
+                    // would only hide the dialog the user is working in.
+                    send_update(Update::ContainerFileError(error.to_string()));
+                    return Ok("".into());
+                }
+            }
         }
-        UiEvent::ListNamespaces => match backend.kube.list_namespace_summaries().await {
-            Ok(namespaces) => {
-                send_update(Update::Namespaces(namespaces));
-                Ok("listed namespaces".into())
-            }
-            Err(e) => {
-                send_update(Update::Error(format!("Failed to list namespaces: {}", e)));
-                Err(e)
-            }
-        },
         UiEvent::StopLogStream => {
+            cancel_log_stream().await;
             send_update(Update::LogStreamEnded);
-            Ok("stopped log stream".into())
+            return Ok("stopped log stream".into());
         }
     };
 
@@ -285,11 +338,11 @@ async fn handle_command(command: UiEvent) -> Result<String, Error> {
     Ok("".into())
 }
 
-async fn stream_logs(namespace: &str, pod: &str, container: Option<&str>) {
+async fn stream_logs(namespace: &str, pod: &str, container: Option<&str>, previous: bool) {
     let backend = backend();
     let mut receiver = match backend
         .kube
-        .stream_pod_logs(namespace, pod, container)
+        .stream_pod_logs(namespace, pod, container, previous)
         .await
     {
         Ok(receiver) => receiver,
@@ -299,13 +352,34 @@ async fn stream_logs(namespace: &str, pod: &str, container: Option<&str>) {
         }
     };
 
+    // Starting a stream replaces the sender, which cancels any previous one.
+    let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    *stream_cancel_slot().lock().await = Some(cancel_tx);
+
     // Forward lines in batches so a busy log costs a few UI polls, not one each.
     let mut batch = Vec::with_capacity(64);
-    while let Some(line) = receiver.recv().await {
-        batch.push(line);
-        if batch.len() >= 64 {
-            send_update(Update::LogLines(std::mem::take(&mut batch)));
+    let mut cancelled = false;
+    loop {
+        tokio::select! {
+            _ = &mut cancel_rx => {
+                cancelled = true;
+                break;
+            }
+            line = receiver.recv() => match line {
+                Some(line) => {
+                    batch.push(line);
+                    if batch.len() >= 64 {
+                        send_update(Update::LogLines(std::mem::take(&mut batch)));
+                    }
+                }
+                None => break,
+            },
         }
+    }
+    if cancelled {
+        // Stop announces the end itself; a replacement stream keeps the UI
+        // in the streaming state.
+        return;
     }
     if !batch.is_empty() {
         send_update(Update::LogLines(batch));

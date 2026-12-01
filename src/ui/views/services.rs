@@ -10,8 +10,7 @@ use crate::ui::views::table_body;
 
 pub fn view(s: &AppState, t: &tok::Theme) -> El {
     let rows: Vec<El> = s
-        .services
-        .iter()
+        .filtered_services()
         .map(|service| {
             let ports = service
                 .ports
@@ -75,7 +74,10 @@ pub fn view(s: &AppState, t: &tok::Theme) -> El {
             t,
         ))
         .child(if rows.is_empty() {
-            empty("No services visible with the current credentials.", t)
+            match s.selected_namespace.as_deref() {
+                Some(ns) => empty(&format!("No services in namespace {ns}."), t),
+                None => empty("No services visible with the current credentials.", t),
+            }
         } else {
             table_body(rows)
         })

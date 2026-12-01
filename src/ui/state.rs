@@ -4,14 +4,18 @@
 //! Rune diffs and re-renders on each mutation.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc;
 
+use rune::TextEdit;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc as tokio_mpsc;
 
 use crate::{
     alerting::{Alert, AlertManager},
+    app_logs::AppLogLine,
+    config::ThemeMode,
     kube_client::{
         KubeClient,
         deployments::DeploymentSummary,
@@ -19,11 +23,11 @@ use crate::{
         logs::LogLine,
         namespaces::NamespaceSummary,
         nodes::NodeSummary,
-        pods::PodSummary,
+        pods::{ContainerSummary, PodSummary},
         services::ServiceSummary,
         volumes::{PvSummary, PvcSummary},
     },
-    metrics::MetricsCollector,
+    metrics::{MetricsCollector, MetricsSnapshot},
 };
 
 use super::bridge::Update;
@@ -39,14 +43,16 @@ pub enum NavTab {
     Deployments,
     Services,
     Volumes,
+    Metrics,
     Logs,
+    AppLogs,
     Events,
     Alerts,
 }
 
 impl NavTab {
     /// Tabs in sidebar order.
-    pub const ALL: [NavTab; 10] = [
+    pub const ALL: [NavTab; 12] = [
         NavTab::Overview,
         NavTab::Nodes,
         NavTab::Namespaces,
@@ -54,7 +60,9 @@ impl NavTab {
         NavTab::Deployments,
         NavTab::Services,
         NavTab::Volumes,
+        NavTab::Metrics,
         NavTab::Logs,
+        NavTab::AppLogs,
         NavTab::Events,
         NavTab::Alerts,
     ];
@@ -68,7 +76,9 @@ impl NavTab {
             NavTab::Deployments => "Deployments",
             NavTab::Services => "Services",
             NavTab::Volumes => "Volumes",
+            NavTab::Metrics => "Metrics",
             NavTab::Logs => "Logs",
+            NavTab::AppLogs => "App Logs",
             NavTab::Events => "Events",
             NavTab::Alerts => "Alerts",
         }
@@ -90,6 +100,8 @@ pub struct AppState {
     pub active_tab: NavTab,
     pub selected_namespace: Option<String>,
     pub available_namespaces: Vec<String>,
+    /// Whether the namespace picker overlay is open.
+    pub ns_menu_open: bool,
 
     // --- resource lists ---
     pub namespaces: Vec<NamespaceSummary>,
@@ -106,6 +118,10 @@ pub struct AppState {
     pub selected_event: Option<(String, String)>,
     pub log_lines: Vec<LogLine>,
     pub log_streaming: bool,
+    /// Container followed in the Logs tab; `None` means the pod default.
+    pub log_container: Option<String>,
+    /// Read the previous instance's logs (the one before the last restart).
+    pub log_previous: bool,
 
     // --- alerts ---
     pub active_alerts: Vec<Alert>,
@@ -113,30 +129,76 @@ pub struct AppState {
     // --- UI state ---
     pub app_title: String,
     pub dark: bool,
+    /// Where a theme toggle is persisted; `None` keeps it in memory only.
+    pub theme_state_path: Option<PathBuf>,
     pub loading: bool,
     pub error_message: Option<String>,
     pub search_query: String,
+    /// Editable buffer behind the top-bar search field.
+    pub search_edit: TextEdit,
+    /// Latest metrics snapshot pushed by the worker.
+    pub metrics_snapshot: MetricsSnapshot,
+    /// Application logs captured from `tracing` (App Logs tab).
+    pub app_log_lines: Vec<AppLogLine>,
+    /// Buffer revision the lines above were copied from.
+    pub app_logs_rev: u64,
     pub events_warnings_only: bool,
-    pub scale_dialog: Option<ScaleDialogState>,
     pub deploy_dialog: Option<DeployDialogState>,
+    /// Open "read file from container" dialog.
+    pub file_dialog: Option<FileDialogState>,
+    /// Path typed in that dialog; kept outside it so the text input never
+    /// points into a dialog that may have closed.
+    pub file_path_edit: TextEdit,
     pub confirm_dialog: Option<ConfirmDialogState>,
-}
-
-/// State for the scale-replicas dialog.
-#[derive(Debug, Clone)]
-pub struct ScaleDialogState {
-    pub resource_name: String,
-    pub namespace: String,
-    pub current_replicas: i32,
-    pub desired_replicas: i32,
 }
 
 /// State for the deploy-manifest dialog.
 #[derive(Debug, Clone)]
 pub struct DeployDialogState {
-    pub yaml_text: String,
+    pub yaml_text: TextEdit,
     pub target_namespace: String,
     pub error: Option<String>,
+}
+
+impl DeployDialogState {
+    /// Open an empty YAML editor targeting `namespace`.
+    pub fn new(namespace: impl Into<String>) -> Self {
+        Self {
+            yaml_text: TextEdit::default(),
+            target_namespace: namespace.into(),
+            error: None,
+        }
+    }
+}
+
+/// State for the "read a file inside the container" dialog.
+#[derive(Debug, Clone)]
+pub struct FileDialogState {
+    pub namespace: String,
+    pub pod: String,
+    pub container: String,
+    /// File content, once read.
+    pub output: Option<String>,
+    pub error: Option<String>,
+    pub loading: bool,
+}
+
+impl FileDialogState {
+    /// Open the dialog for one container.
+    pub fn new(
+        namespace: impl Into<String>,
+        pod: impl Into<String>,
+        container: impl Into<String>,
+    ) -> Self {
+        Self {
+            namespace: namespace.into(),
+            pod: pod.into(),
+            container: container.into(),
+            output: None,
+            error: None,
+            loading: false,
+        }
+    }
 }
 
 /// Generic confirmation dialog.
@@ -190,9 +252,15 @@ pub enum UiEvent {
         namespace: String,
         pod: String,
         container: Option<String>,
+        previous: bool,
     },
-    SelectNamespace(Option<String>), // new
-    ListNamespaces,                  // new
+    /// Read a file from the container's filesystem via exec.
+    ReadContainerFile {
+        namespace: String,
+        pod: String,
+        container: String,
+        path: String,
+    },
     StopLogStream,
 }
 
@@ -214,6 +282,7 @@ impl AppState {
             active_tab: NavTab::default(),
             selected_namespace: None,
             available_namespaces: Vec::new(),
+            ns_menu_open: false,
             namespaces: Vec::new(),
             nodes: Vec::new(),
             pods: Vec::new(),
@@ -226,15 +295,23 @@ impl AppState {
             selected_event: None,
             log_lines: Vec::new(),
             log_streaming: false,
+            log_container: None,
+            log_previous: false,
             active_alerts: Vec::new(),
             app_title: crate::config::default_window_title(),
             dark,
+            theme_state_path: None,
             loading: false,
             error_message: None,
             search_query: String::new(),
+            search_edit: TextEdit::default(),
+            metrics_snapshot: MetricsSnapshot::default(),
+            app_log_lines: Vec::new(),
+            app_logs_rev: 0,
             events_warnings_only: false,
-            scale_dialog: None,
             deploy_dialog: None,
+            file_dialog: None,
+            file_path_edit: TextEdit::default(),
             confirm_dialog: None,
         }
     }
@@ -261,6 +338,20 @@ impl AppState {
             }
             Update::Events(events) => self.events = events,
             Update::Alerts(alerts) => self.active_alerts = alerts,
+            Update::Metrics(snapshot) => self.metrics_snapshot = snapshot,
+            Update::ManifestError {
+                namespace,
+                yaml,
+                message,
+            } => {
+                // Reopen the editor with the text intact so the user can fix it.
+                self.deploy_dialog = Some(DeployDialogState {
+                    yaml_text: TextEdit::new(yaml),
+                    target_namespace: namespace,
+                    error: Some(message),
+                });
+                self.loading = false;
+            }
             Update::LogLines(lines) => {
                 self.log_lines.extend(lines);
                 // Keep the buffer bounded; the view sticks to the tail.
@@ -270,6 +361,19 @@ impl AppState {
                 }
             }
             Update::LogStreamEnded => self.log_streaming = false,
+            Update::ContainerFile(content) => {
+                if let Some(dialog) = &mut self.file_dialog {
+                    dialog.output = Some(content);
+                    dialog.error = None;
+                    dialog.loading = false;
+                }
+            }
+            Update::ContainerFileError(message) => {
+                if let Some(dialog) = &mut self.file_dialog {
+                    dialog.error = Some(message);
+                    dialog.loading = false;
+                }
+            }
         }
     }
 
@@ -288,26 +392,26 @@ impl AppState {
         let _ = self.cmd_tx.send(event);
     }
 
-    /// Cycle to the next available namespace, or clear the selection at the end.
-    pub fn cycle_namespace(&mut self) {
-        if self.available_namespaces.is_empty() {
-            self.selected_namespace = Some("default".to_string());
-            return;
-        }
-        match &self.selected_namespace {
-            None => {
-                self.selected_namespace = Some(self.available_namespaces[0].clone());
-            }
-            Some(current) => {
-                let idx = self.available_namespaces.iter().position(|n| n == current);
-                match idx {
-                    Some(i) if i + 1 < self.available_namespaces.len() => {
-                        self.selected_namespace = Some(self.available_namespaces[i + 1].clone());
-                    }
-                    _ => {
-                        self.selected_namespace = None;
-                    }
-                }
+    /// Set the namespace filter and close the picker.
+    pub fn select_namespace(&mut self, namespace: Option<String>) {
+        self.selected_namespace = namespace;
+        self.ns_menu_open = false;
+    }
+
+    /// Flip between the dark and light palettes at runtime.
+    ///
+    /// When a state path is configured the choice is written to disk, so it
+    /// survives a restart. Without one (as in tests) it stays in memory.
+    pub fn toggle_theme(&mut self) {
+        self.dark = !self.dark;
+        if let Some(path) = &self.theme_state_path {
+            let mode = if self.dark {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            };
+            if let Err(error) = crate::config::save_theme_preference_to(path, mode) {
+                tracing::warn!(%error, "failed to save theme preference");
             }
         }
     }
@@ -318,6 +422,65 @@ impl AppState {
         namespace: &'a str,
     ) -> impl Iterator<Item = &'a PodSummary> {
         self.pods.iter().filter(move |p| p.namespace == namespace)
+    }
+
+    /// Containers of the pod currently followed in the Logs tab.
+    pub fn log_pod_containers(&self) -> &[ContainerSummary] {
+        self.log_pod()
+            .map(|p| p.containers.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Init containers of the pod currently followed in the Logs tab.
+    pub fn log_pod_init_containers(&self) -> &[ContainerSummary] {
+        self.log_pod()
+            .map(|p| p.init_containers.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// The pod currently followed in the Logs tab, if still in the list.
+    fn log_pod(&self) -> Option<&PodSummary> {
+        let subject = self.selected_pod.as_deref()?;
+        self.pods
+            .iter()
+            .find(|p| format!("{}/{}", p.namespace, p.name) == subject)
+    }
+
+    /// Switch the log stream to `container` (`None` = the pod default).
+    ///
+    /// Restarts the stream from scratch so lines from the previous container
+    /// do not mix with the new ones.
+    pub fn follow_container(&mut self, container: Option<String>) {
+        self.restart_log_stream(container);
+    }
+
+    /// Flip between the current and the previous container instance.
+    ///
+    /// Previous logs are what you need after a crash: the instance that died
+    /// is no longer writing, so the live stream would show nothing.
+    pub fn toggle_previous_logs(&mut self) {
+        self.log_previous = !self.log_previous;
+        let container = self.log_container.clone();
+        self.restart_log_stream(container);
+    }
+
+    /// Restart the stream for `container`, keeping the instance choice.
+    fn restart_log_stream(&mut self, container: Option<String>) {
+        let Some(subject) = self.selected_pod.clone() else {
+            return;
+        };
+        let Some((namespace, pod)) = subject.split_once('/') else {
+            return;
+        };
+        self.log_container = container.clone();
+        self.log_lines.clear();
+        self.log_streaming = true;
+        self.dispatch(UiEvent::StreamLogs {
+            namespace: namespace.to_string(),
+            pod: pod.to_string(),
+            container,
+            previous: self.log_previous,
+        });
     }
 
     /// Filter pods by search query and selected namespace.
@@ -345,6 +508,30 @@ impl AppState {
                 || e.message.to_lowercase().contains(&q);
             ns_match && type_match && q_match
         })
+    }
+
+    /// Filter deployments by the selected namespace.
+    pub fn filtered_deployments(&self) -> impl Iterator<Item = &DeploymentSummary> {
+        let ns = self.selected_namespace.as_deref();
+        self.deployments
+            .iter()
+            .filter(move |d| ns.is_none_or(|n| d.namespace == n))
+    }
+
+    /// Filter services by the selected namespace.
+    pub fn filtered_services(&self) -> impl Iterator<Item = &ServiceSummary> {
+        let ns = self.selected_namespace.as_deref();
+        self.services
+            .iter()
+            .filter(move |s| ns.is_none_or(|n| s.namespace == n))
+    }
+
+    /// Filter persistent volume claims by the selected namespace.
+    pub fn filtered_pvcs(&self) -> impl Iterator<Item = &PvcSummary> {
+        let ns = self.selected_namespace.as_deref();
+        self.pvcs
+            .iter()
+            .filter(move |p| ns.is_none_or(|n| p.namespace == n))
     }
 
     /// Return the currently selected event summary, if still present.
@@ -391,6 +578,10 @@ mod tests {
     use crate::kube_client::pods::PodPhase;
 
     fn test_state() -> AppState {
+        test_state_with_commands().0
+    }
+
+    fn test_state_with_commands() -> (AppState, tokio_mpsc::UnboundedReceiver<UiEvent>) {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let config = AppConfig::default();
         let kube = rt.block_on(async {
@@ -402,8 +593,11 @@ mod tests {
         let metrics = Arc::new(MetricsCollector::new(kube.clone()));
         let alerts = Arc::new(AlertManager::new(config.alerting.clone()));
         let (_tx, rx) = mpsc::channel();
-        let (cmd_tx, _cmd_rx) = tokio_mpsc::unbounded_channel();
-        AppState::new(kube, metrics, alerts, rx, cmd_tx, true)
+        let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
+        (
+            AppState::new(kube, metrics, alerts, rx, cmd_tx, true),
+            cmd_rx,
+        )
     }
 
     fn pod(name: &str, namespace: &str) -> PodSummary {
@@ -416,6 +610,7 @@ mod tests {
             node: Some("node-1".to_string()),
             age_secs: 60,
             containers: Vec::new(),
+            init_containers: Vec::new(),
             ip: None,
             labels: std::collections::BTreeMap::new(),
         }
@@ -442,20 +637,78 @@ mod tests {
     }
 
     #[test]
-    fn cycle_namespace_wraps_to_none() {
+    fn manifest_error_reopens_editor_with_text() {
         let mut state = test_state();
-        state.cycle_namespace();
-        assert_eq!(state.selected_namespace.as_deref(), Some("default"));
+        state.apply(Update::ManifestError {
+            namespace: "prod".to_string(),
+            yaml: "kind: Deployment".to_string(),
+            message: "invalid manifest".to_string(),
+        });
 
-        state.selected_namespace = None;
-        state.available_namespaces = vec!["default".to_string(), "prod".to_string()];
+        let dialog = state.deploy_dialog.expect("editor reopens on failure");
+        assert_eq!(dialog.target_namespace, "prod");
+        assert_eq!(dialog.yaml_text.text, "kind: Deployment");
+        assert_eq!(dialog.error.as_deref(), Some("invalid manifest"));
+    }
 
-        state.cycle_namespace();
-        assert_eq!(state.selected_namespace.as_deref(), Some("default"));
-        state.cycle_namespace();
+    #[test]
+    fn container_file_updates_the_open_dialog() {
+        let mut state = test_state();
+        state.file_dialog = Some(FileDialogState::new("default", "web-0", "app"));
+        state.file_dialog.as_mut().expect("dialog").loading = true;
+
+        state.apply(Update::ContainerFile("hello".to_string()));
+
+        let dialog = state.file_dialog.as_ref().expect("dialog stays open");
+        assert_eq!(dialog.output.as_deref(), Some("hello"));
+        assert_eq!(dialog.error, None);
+        assert!(!dialog.loading);
+
+        state.apply(Update::ContainerFileError("no such file".to_string()));
+        let dialog = state.file_dialog.as_ref().expect("dialog stays open");
+        assert_eq!(dialog.error.as_deref(), Some("no such file"));
+        assert!(!dialog.loading);
+    }
+
+    #[test]
+    fn select_namespace_sets_filter_and_closes_menu() {
+        let mut state = test_state();
+        state.ns_menu_open = true;
+        state.select_namespace(Some("prod".to_string()));
         assert_eq!(state.selected_namespace.as_deref(), Some("prod"));
-        state.cycle_namespace();
+        assert!(!state.ns_menu_open);
+
+        state.ns_menu_open = true;
+        state.select_namespace(None);
         assert_eq!(state.selected_namespace, None);
+        assert!(!state.ns_menu_open);
+    }
+
+    #[test]
+    fn toggle_theme_flips_palette() {
+        let mut state = test_state();
+        let initial = state.dark;
+        state.toggle_theme();
+        assert_eq!(state.dark, !initial);
+        state.toggle_theme();
+        assert_eq!(state.dark, initial);
+    }
+
+    #[test]
+    fn toggle_theme_persists_to_the_state_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ui-state.toml");
+        let mut state = test_state();
+        state.theme_state_path = Some(path.clone());
+        state.dark = true;
+
+        state.toggle_theme();
+
+        assert!(!state.dark);
+        assert_eq!(
+            crate::config::load_theme_preference_from(&path),
+            Some(ThemeMode::Light)
+        );
     }
 
     #[test]
@@ -532,5 +785,216 @@ mod tests {
         );
         state.selected_event = Some(("default".to_string(), "missing".to_string()));
         assert!(state.selected_event_summary().is_none());
+    }
+
+    #[test]
+    fn filtered_namespaced_lists_respect_selection() {
+        let mut state = test_state();
+        state.deployments = vec![
+            DeploymentSummary {
+                name: "web".to_string(),
+                namespace: "default".to_string(),
+                replicas: 2,
+                ready_replicas: 2,
+                available_replicas: 2,
+                updated_replicas: 2,
+                strategy: "RollingUpdate".to_string(),
+                image: "nginx:1".to_string(),
+                age_secs: 60,
+                conditions: Vec::new(),
+                labels: std::collections::BTreeMap::new(),
+            },
+            DeploymentSummary {
+                name: "coredns".to_string(),
+                namespace: "kube-system".to_string(),
+                replicas: 1,
+                ready_replicas: 1,
+                available_replicas: 1,
+                updated_replicas: 1,
+                strategy: "RollingUpdate".to_string(),
+                image: "coredns:1".to_string(),
+                age_secs: 60,
+                conditions: Vec::new(),
+                labels: std::collections::BTreeMap::new(),
+            },
+        ];
+        state.services = vec![
+            ServiceSummary {
+                name: "web".to_string(),
+                namespace: "default".to_string(),
+                service_type: "ClusterIP".to_string(),
+                cluster_ip: Some("10.0.0.1".to_string()),
+                external_ip: None,
+                ports: Vec::new(),
+                selector: std::collections::BTreeMap::new(),
+                age_secs: 60,
+            },
+            ServiceSummary {
+                name: "kube-dns".to_string(),
+                namespace: "kube-system".to_string(),
+                service_type: "ClusterIP".to_string(),
+                cluster_ip: Some("10.0.0.2".to_string()),
+                external_ip: None,
+                ports: Vec::new(),
+                selector: std::collections::BTreeMap::new(),
+                age_secs: 60,
+            },
+        ];
+        state.pvcs = vec![
+            PvcSummary {
+                name: "data".to_string(),
+                namespace: "default".to_string(),
+                status: "Bound".to_string(),
+                volume: None,
+                capacity: None,
+                access_modes: Vec::new(),
+                storage_class: None,
+                age_secs: 60,
+            },
+            PvcSummary {
+                name: "cache".to_string(),
+                namespace: "prod".to_string(),
+                status: "Bound".to_string(),
+                volume: None,
+                capacity: None,
+                access_modes: Vec::new(),
+                storage_class: None,
+                age_secs: 60,
+            },
+        ];
+
+        assert_eq!(state.filtered_deployments().count(), 2);
+        assert_eq!(state.filtered_services().count(), 2);
+        assert_eq!(state.filtered_pvcs().count(), 2);
+
+        state.selected_namespace = Some("default".to_string());
+        let deployments: Vec<_> = state
+            .filtered_deployments()
+            .map(|d| d.name.as_str())
+            .collect();
+        let services: Vec<_> = state.filtered_services().map(|s| s.name.as_str()).collect();
+        let pvcs: Vec<_> = state.filtered_pvcs().map(|p| p.name.as_str()).collect();
+        assert_eq!(deployments, vec!["web"]);
+        assert_eq!(services, vec!["web"]);
+        assert_eq!(pvcs, vec!["data"]);
+
+        state.selected_namespace = Some("prod".to_string());
+        assert_eq!(state.filtered_deployments().count(), 0);
+        assert_eq!(state.filtered_services().count(), 0);
+        assert_eq!(state.filtered_pvcs().count(), 1);
+    }
+
+    fn container(name: &str) -> ContainerSummary {
+        ContainerSummary {
+            name: name.to_string(),
+            image: "nginx:latest".to_string(),
+            ready: true,
+            restarts: 0,
+            state: crate::kube_client::pods::ContainerState::Running,
+            cpu_request: None,
+            memory_request: None,
+            cpu_limit: None,
+            memory_limit: None,
+        }
+    }
+
+    #[test]
+    fn log_pod_containers_matches_the_selected_pod() {
+        let mut state = test_state();
+        let mut web = pod("web-0", "default");
+        web.containers = vec![container("app"), container("sidecar")];
+        state.pods = vec![web, pod("api-0", "default")];
+
+        state.selected_pod = None;
+        assert!(state.log_pod_containers().is_empty());
+
+        state.selected_pod = Some("default/web-0".to_string());
+        let names: Vec<_> = state
+            .log_pod_containers()
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["app", "sidecar"]);
+    }
+
+    #[test]
+    fn follow_container_restarts_the_stream_for_that_container() {
+        use crate::kube_client::logs::LogLevel;
+
+        let (mut state, mut commands) = test_state_with_commands();
+        state.selected_pod = Some("default/web-0".to_string());
+        state.log_container = Some("app".to_string());
+        state.log_streaming = false;
+        state.log_lines.push(LogLine {
+            container: "app".to_string(),
+            line: "old line".to_string(),
+            level: LogLevel::Info,
+        });
+
+        state.follow_container(Some("sidecar".to_string()));
+
+        assert_eq!(state.log_container.as_deref(), Some("sidecar"));
+        assert!(state.log_streaming);
+        assert!(state.log_lines.is_empty());
+        match commands.try_recv().expect("expected a StreamLogs command") {
+            UiEvent::StreamLogs {
+                namespace,
+                pod,
+                container,
+                previous,
+            } => {
+                assert_eq!(namespace, "default");
+                assert_eq!(pod, "web-0");
+                assert_eq!(container.as_deref(), Some("sidecar"));
+                assert!(!previous);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn log_pod_init_containers_matches_the_selected_pod() {
+        let mut state = test_state();
+        let mut web = pod("web-0", "default");
+        web.containers = vec![container("app")];
+        web.init_containers = vec![container("migrate")];
+        state.pods = vec![web];
+
+        state.selected_pod = Some("default/web-0".to_string());
+        let names: Vec<_> = state
+            .log_pod_init_containers()
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["migrate"]);
+
+        state.selected_pod = Some("default/missing".to_string());
+        assert!(state.log_pod_init_containers().is_empty());
+    }
+
+    #[test]
+    fn toggle_previous_logs_restarts_stream_for_previous_instance() {
+        let (mut state, mut commands) = test_state_with_commands();
+        state.selected_pod = Some("default/web-0".to_string());
+        state.log_container = Some("app".to_string());
+        assert!(!state.log_previous);
+
+        state.toggle_previous_logs();
+
+        assert!(state.log_previous);
+        match commands.try_recv().expect("expected a StreamLogs command") {
+            UiEvent::StreamLogs {
+                container,
+                previous,
+                ..
+            } => {
+                assert_eq!(container.as_deref(), Some("app"));
+                assert!(previous);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        state.toggle_previous_logs();
+        assert!(!state.log_previous);
     }
 }

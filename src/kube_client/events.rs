@@ -50,14 +50,14 @@ impl KubeClient {
                 let api: Api<Event> = Api::namespaced(self.client().clone(), ns);
                 api.list(&Default::default())
                     .await
-                    .map_err(Error::KubeClient)?
+                    .map_err(Error::from)?
                     .items
             }
             None => {
                 let api: Api<Event> = Api::all(self.client().clone());
                 api.list(&Default::default())
                     .await
-                    .map_err(Error::KubeClient)?
+                    .map_err(Error::from)?
                     .items
             }
         };

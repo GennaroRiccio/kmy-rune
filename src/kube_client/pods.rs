@@ -22,6 +22,8 @@ pub struct PodSummary {
     pub restarts: i32,
     pub ready: String,
     pub containers: Vec<ContainerSummary>,
+    /// Init containers, in spec order. Empty for most pods.
+    pub init_containers: Vec<ContainerSummary>,
     pub age_secs: i64,
     pub labels: std::collections::BTreeMap<String, String>,
 }
@@ -96,11 +98,11 @@ impl KubeClient {
         let pods: Vec<Pod> = match namespace {
             Some(ns) => {
                 let api: Api<Pod> = Api::namespaced(self.client().clone(), ns);
-                api.list(&lp).await.map_err(Error::KubeClient)?.items
+                api.list(&lp).await.map_err(Error::from)?.items
             }
             None => {
                 let api: Api<Pod> = Api::all(self.client().clone());
-                api.list(&lp).await.map_err(Error::KubeClient)?.items
+                api.list(&lp).await.map_err(Error::from)?.items
             }
         };
 
@@ -113,7 +115,7 @@ impl KubeClient {
         let api: Api<Pod> = Api::namespaced(self.client().clone(), namespace);
         api.delete(name, &DeleteParams::default())
             .await
-            .map_err(Error::KubeClient)?;
+            .map_err(Error::from)?;
         Ok(())
     }
 
@@ -121,7 +123,7 @@ impl KubeClient {
     #[instrument(skip(self))]
     pub async fn get_pod(&self, namespace: &str, name: &str) -> Result<PodSummary> {
         let api: Api<Pod> = Api::namespaced(self.client().clone(), namespace);
-        let pod = api.get(name).await.map_err(Error::KubeClient)?;
+        let pod = api.get(name).await.map_err(Error::from)?;
         Ok(pod_to_summary(pod))
     }
 }
@@ -140,23 +142,89 @@ fn pod_to_summary(pod: Pod) -> PodSummary {
     // Determine terminating state
     let is_terminating = pod.metadata.deletion_timestamp.is_some();
 
-    // Containers
-    let init_statuses = status
+    // Containers: statuses are keyed by name, specs carry the desired set.
+    let statuses = status
         .and_then(|s| s.container_statuses.as_ref())
         .map(|v| v.as_slice())
         .unwrap_or(&[]);
-
-    let container_specs = spec
-        .and_then(|s| Some(s.containers.as_slice()))
+    let init_statuses = status
+        .and_then(|s| s.init_container_statuses.as_ref())
+        .map(|v| v.as_slice())
         .unwrap_or(&[]);
 
+    let container_specs = spec.map(|s| s.containers.as_slice()).unwrap_or(&[]);
+    let init_specs = spec
+        .and_then(|s| s.init_containers.as_deref())
+        .unwrap_or(&[]);
+
+    let (containers, total_restarts, ready_count) = summarize_containers(container_specs, statuses);
+    // Init containers run to completion and never count towards readiness.
+    let (init_containers, _, _) = summarize_containers(init_specs, init_statuses);
+
+    let total = container_specs.len();
+    let ready = format!("{ready_count}/{total}");
+
+    // Phase
+    let phase_str = status.and_then(|s| s.phase.as_deref()).unwrap_or("Unknown");
+
+    let phase = if is_terminating {
+        PodPhase::Terminating
+    } else {
+        // Check container states for more specific status
+        let waiting_reason = containers
+            .iter()
+            .filter_map(|c| {
+                if let ContainerState::Waiting { reason: Some(r) } = &c.state {
+                    Some(r.as_str())
+                } else {
+                    None
+                }
+            })
+            .next();
+
+        match waiting_reason {
+            Some("CrashLoopBackOff") => PodPhase::CrashLoopBackOff,
+            Some("ImagePullBackOff") | Some("ErrImagePull") => PodPhase::ImagePullBackOff,
+            _ => match phase_str {
+                "Pending" => PodPhase::Pending,
+                "Running" => PodPhase::Running,
+                "Succeeded" => PodPhase::Succeeded,
+                "Failed" => PodPhase::Failed,
+                "Completed" => PodPhase::Completed,
+                other => PodPhase::Other(other.to_string()),
+            },
+        }
+    };
+
+    let age_secs = super::age_secs(&pod);
+
+    PodSummary {
+        name,
+        namespace,
+        status: phase,
+        node,
+        ip,
+        restarts: total_restarts,
+        ready,
+        containers,
+        init_containers,
+        age_secs,
+        labels,
+    }
+}
+
+/// Build summaries for a container list, summing restarts and ready count.
+fn summarize_containers(
+    specs: &[k8s_openapi::api::core::v1::Container],
+    statuses: &[k8s_openapi::api::core::v1::ContainerStatus],
+) -> (Vec<ContainerSummary>, i32, usize) {
     let mut total_restarts = 0i32;
     let mut ready_count = 0usize;
 
-    let containers: Vec<ContainerSummary> = container_specs
+    let summaries = specs
         .iter()
         .map(|cs| {
-            let cs_status = init_statuses.iter().find(|s| s.name == cs.name);
+            let cs_status = statuses.iter().find(|s| s.name == cs.name);
             let restarts = cs_status.map(|s| s.restart_count).unwrap_or(0);
             total_restarts += restarts;
             let ready = cs_status.map(|s| s.ready).unwrap_or(false);
@@ -216,53 +284,5 @@ fn pod_to_summary(pod: Pod) -> PodSummary {
         })
         .collect();
 
-    let total = container_specs.len();
-    let ready = format!("{ready_count}/{total}");
-
-    // Phase
-    let phase_str = status.and_then(|s| s.phase.as_deref()).unwrap_or("Unknown");
-
-    let phase = if is_terminating {
-        PodPhase::Terminating
-    } else {
-        // Check container states for more specific status
-        let waiting_reason = containers
-            .iter()
-            .filter_map(|c| {
-                if let ContainerState::Waiting { reason: Some(r) } = &c.state {
-                    Some(r.as_str())
-                } else {
-                    None
-                }
-            })
-            .next();
-
-        match waiting_reason {
-            Some("CrashLoopBackOff") => PodPhase::CrashLoopBackOff,
-            Some("ImagePullBackOff") | Some("ErrImagePull") => PodPhase::ImagePullBackOff,
-            _ => match phase_str {
-                "Pending" => PodPhase::Pending,
-                "Running" => PodPhase::Running,
-                "Succeeded" => PodPhase::Succeeded,
-                "Failed" => PodPhase::Failed,
-                "Completed" => PodPhase::Completed,
-                other => PodPhase::Other(other.to_string()),
-            },
-        }
-    };
-
-    let age_secs = super::age_secs(&pod);
-
-    PodSummary {
-        name,
-        namespace,
-        status: phase,
-        node,
-        ip,
-        restarts: total_restarts,
-        ready,
-        containers,
-        age_secs,
-        labels,
-    }
+    (summaries, total_restarts, ready_count)
 }

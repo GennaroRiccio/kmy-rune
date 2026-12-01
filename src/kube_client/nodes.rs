@@ -50,10 +50,7 @@ impl KubeClient {
     #[instrument(skip(self))]
     pub async fn list_nodes(&self) -> Result<Vec<NodeSummary>> {
         let api: Api<Node> = Api::all(self.client().clone());
-        let nodes = api
-            .list(&Default::default())
-            .await
-            .map_err(Error::KubeClient)?;
+        let nodes = api.list(&Default::default()).await.map_err(Error::from)?;
 
         let summaries = nodes.items.into_iter().map(node_to_summary).collect();
 
@@ -70,7 +67,7 @@ impl KubeClient {
         });
         api.patch(name, &PatchParams::apply("kmy-rune"), &Patch::Merge(&patch))
             .await
-            .map_err(Error::KubeClient)?;
+            .map_err(Error::from)?;
         Ok(())
     }
 
@@ -84,7 +81,7 @@ impl KubeClient {
         });
         api.patch(name, &PatchParams::apply("kmy-rune"), &Patch::Merge(&patch))
             .await
-            .map_err(Error::KubeClient)?;
+            .map_err(Error::from)?;
         Ok(())
     }
 }
@@ -101,10 +98,10 @@ fn node_to_summary(node: Node) -> NodeSummary {
     // Determine roles from labels
     let roles = node
         .labels()
-        .iter()
-        .filter_map(|(k, _)| {
+        .keys()
+        .filter_map(|k| {
             k.strip_prefix("node-role.kubernetes.io/")
-                .map(|r| r.to_string())
+                .map(str::to_string)
         })
         .collect::<Vec<_>>();
 

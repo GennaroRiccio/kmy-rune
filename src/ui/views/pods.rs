@@ -5,7 +5,7 @@ use rune::{El, col, el, row, text};
 
 use crate::kube_client::pods::{PodPhase, PodSummary};
 use crate::ui::components::{age, button, cell, cell_muted, empty, pill, table_header_with_gap};
-use crate::ui::state::{AppState, ConfirmAction, ConfirmDialogState, NavTab, UiEvent};
+use crate::ui::state::{AppState, ConfirmAction, ConfirmDialogState, NavTab};
 use crate::ui::theme;
 use crate::ui::views::table_body;
 
@@ -123,6 +123,8 @@ fn pod_row(pod: &PodSummary, cols: &PodColumns, t: &tok::Theme) -> El {
     let name = pod.name.clone();
     let log_namespace = namespace.clone();
     let log_name = name.clone();
+    // The API follows the pod's first container when none is named.
+    let log_container = pod.containers.first().map(|c| c.name.clone());
     let delete_namespace = namespace;
     let delete_name = name;
 
@@ -161,15 +163,9 @@ fn pod_row(pod: &PodSummary, cols: &PodColumns, t: &tok::Theme) -> El {
                 .w(cols.actions)
                 .gap(tok::space::S2)
                 .child(button("Logs", t).on_press(move |st: &mut AppState| {
-                    st.log_lines.clear();
-                    st.log_streaming = true;
                     st.selected_pod = Some(format!("{log_namespace}/{log_name}"));
                     st.active_tab = NavTab::Logs;
-                    st.dispatch(UiEvent::StreamLogs {
-                        namespace: log_namespace.clone(),
-                        pod: log_name.clone(),
-                        container: None,
-                    });
+                    st.follow_container(log_container.clone());
                 }))
                 .child(button("Delete", t).on_press(move |st: &mut AppState| {
                     st.confirm_dialog = Some(ConfirmDialogState {

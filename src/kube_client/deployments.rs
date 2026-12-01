@@ -48,14 +48,14 @@ impl KubeClient {
                 let api: Api<Deployment> = Api::namespaced(self.client().clone(), ns);
                 api.list(&Default::default())
                     .await
-                    .map_err(Error::KubeClient)?
+                    .map_err(Error::from)?
                     .items
             }
             None => {
                 let api: Api<Deployment> = Api::all(self.client().clone());
                 api.list(&Default::default())
                     .await
-                    .map_err(Error::KubeClient)?
+                    .map_err(Error::from)?
                     .items
             }
         };
@@ -72,7 +72,7 @@ impl KubeClient {
         });
         api.patch(name, &PatchParams::apply("kmy-rune"), &Patch::Merge(&patch))
             .await
-            .map_err(Error::KubeClient)?;
+            .map_err(Error::from)?;
         Ok(())
     }
 
@@ -94,7 +94,7 @@ impl KubeClient {
         });
         api.patch(name, &PatchParams::apply("kmy-rune"), &Patch::Merge(&patch))
             .await
-            .map_err(Error::KubeClient)?;
+            .map_err(Error::from)?;
         Ok(())
     }
 
@@ -112,7 +112,7 @@ impl KubeClient {
                 &Patch::Apply(&deployment),
             )
             .await
-            .map_err(Error::KubeClient)?;
+            .map_err(Error::from)?;
         Ok(deployment_to_summary(result))
     }
 }

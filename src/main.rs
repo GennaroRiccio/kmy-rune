@@ -46,6 +46,7 @@ fn main() -> Result<()> {
     tracing_subscriber::registry()
         .with(EnvFilter::new(&args.log_level))
         .with(fmt_layer)
+        .with(kmy_rune::app_logs::layer())
         .init();
 
     tracing::info!("Starting kmy-rune");

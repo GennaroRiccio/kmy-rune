@@ -40,10 +40,7 @@ impl KubeClient {
     #[instrument(skip(self))]
     pub async fn list_persistent_volumes(&self) -> Result<Vec<PvSummary>> {
         let api: Api<PersistentVolume> = Api::all(self.client().clone());
-        let pvs = api
-            .list(&Default::default())
-            .await
-            .map_err(Error::KubeClient)?;
+        let pvs = api.list(&Default::default()).await.map_err(Error::from)?;
         Ok(pvs.items.into_iter().map(pv_to_summary).collect())
     }
 
@@ -55,14 +52,14 @@ impl KubeClient {
                 let api: Api<PersistentVolumeClaim> = Api::namespaced(self.client().clone(), ns);
                 api.list(&Default::default())
                     .await
-                    .map_err(Error::KubeClient)?
+                    .map_err(Error::from)?
                     .items
             }
             None => {
                 let api: Api<PersistentVolumeClaim> = Api::all(self.client().clone());
                 api.list(&Default::default())
                     .await
-                    .map_err(Error::KubeClient)?
+                    .map_err(Error::from)?
                     .items
             }
         };

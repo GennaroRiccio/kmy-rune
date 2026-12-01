@@ -9,10 +9,10 @@ use figment::{
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
-use crate::error::{Error, Result as KmyResult};
+use crate::error::Result as KmyResult;
 
 /// Main application configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AppConfig {
     /// Kubernetes configuration
     #[serde(default)]
@@ -245,10 +245,7 @@ pub fn format_title_with_version(title: &str) -> String {
 
 /// Default application window title including the current package version.
 pub fn default_window_title() -> String {
-    format!(
-        "kmy-rune — My Kubernetes Manager v{}",
-        env!("CARGO_PKG_VERSION")
-    )
+    format!("My Kubernetes Manager v{}", env!("CARGO_PKG_VERSION"))
 }
 
 fn default_window_width() -> f32 {
@@ -313,7 +310,7 @@ impl AppConfig {
             figment = figment.merge(Toml::file(path));
         }
 
-        let mut config: AppConfig = figment.extract().map_err(Error::Config)?;
+        let mut config: AppConfig = figment.extract()?;
 
         // Apply kubeconfig override
         if let Some(path) = kubeconfig_override {
@@ -335,16 +332,62 @@ impl AppConfig {
     }
 }
 
-impl Default for AppConfig {
-    fn default() -> Self {
-        Self {
-            kubernetes: KubernetesConfig::default(),
-            ui: UiConfig::default(),
-            metrics: MetricsConfig::default(),
-            alerting: AlertingConfig::default(),
-            logging: LoggingConfig::default(),
-        }
+/// Path of the small UI state file that remembers runtime preferences.
+///
+/// Kept separate from `kmy-rune.toml` so the app never rewrites the user's
+/// hand-written configuration.
+pub fn ui_state_path() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
+    Some(base.join("kmy-rune").join("ui-state.toml"))
+}
+
+/// The persisted slice of UI state: only what is worth remembering.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct UiStateFile {
+    theme: Option<ThemeMode>,
+}
+
+/// Read the theme chosen at runtime, if one was ever saved.
+pub fn load_theme_preference() -> Option<ThemeMode> {
+    ui_state_path().and_then(|path| load_theme_preference_from(&path))
+}
+
+/// Read a saved theme from an explicit path.
+pub fn load_theme_preference_from(path: &Path) -> Option<ThemeMode> {
+    if !path.is_file() {
+        return None;
     }
+    Figment::new()
+        .merge(Toml::file(path))
+        .extract::<UiStateFile>()
+        .ok()?
+        .theme
+}
+
+/// Save the theme chosen at runtime to the default UI state file.
+pub fn save_theme_preference(mode: ThemeMode) -> std::io::Result<()> {
+    let path = ui_state_path().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no config directory available",
+        )
+    })?;
+    save_theme_preference_to(&path, mode)
+}
+
+/// Save a theme choice to an explicit path, creating parent directories.
+pub fn save_theme_preference_to(path: &Path, mode: ThemeMode) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let value = match mode {
+        ThemeMode::Light => "light",
+        ThemeMode::Dark => "dark",
+        ThemeMode::System => "system",
+    };
+    std::fs::write(path, format!("theme = \"{value}\"\n"))
 }
 
 impl Default for KubernetesConfig {
@@ -420,6 +463,17 @@ mod tests {
     }
 
     #[test]
+    fn theme_preference_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kmy-rune").join("ui-state.toml");
+        assert_eq!(load_theme_preference_from(&path), None);
+        save_theme_preference_to(&path, ThemeMode::Light).unwrap();
+        assert_eq!(load_theme_preference_from(&path), Some(ThemeMode::Light));
+        save_theme_preference_to(&path, ThemeMode::Dark).unwrap();
+        assert_eq!(load_theme_preference_from(&path), Some(ThemeMode::Dark));
+    }
+
+    #[test]
     fn test_config_from_file() {
         let toml = r#"
             [kubernetes]
@@ -447,7 +501,7 @@ mod tests {
         let version = env!("CARGO_PKG_VERSION");
         assert_eq!(
             AppConfig::default().ui.window_title,
-            format!("kmy-rune — Kubernetes Manager v{version}")
+            format!("My Kubernetes Manager v{version}")
         );
         assert_eq!(
             format_title_with_version("kmy-rune"),
@@ -459,7 +513,7 @@ mod tests {
         );
         assert_eq!(
             format_title_with_version("   "),
-            format!("kmy-rune — Kubernetes Manager v{version}")
+            format!("My Kubernetes Manager v{version}")
         );
     }
 }

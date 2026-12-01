@@ -1,14 +1,42 @@
-//! Semantic colours layered over Rune's built-in token theme.
+//! Semantic colours layered over the OpenCode design tokens.
 //!
-//! Rune's `tok::theme(dark)` covers surfaces and text; Kubernetes needs a few
-//! status colours it does not ship, so they are defined here once and reused
-//! by every view.
+//! `theme()` resolves the same `rune::Theme` shape the built-in `tok::theme`
+//! returns, but every surface, border and text colour comes from OpenCode's
+//! palette (Inter + IBM Plex Mono are loaded through `AppSpec`). Kubernetes
+//! needs a few status colours it does not ship, so they are defined here once
+//! and reused by every view.
 
 use rune::oklch;
 pub use rune::tok::Theme;
 pub use rune::tok::{motion, radius, space, type_};
 
 use crate::config::AlertSeverity;
+
+/// The OpenCode design tokens for one appearance.
+///
+/// Drop-in replacement for `rune::tok::theme`: the widget code keeps reading
+/// `Theme` fields, but they now carry the brand's colours.
+pub fn theme(dark: bool) -> Theme {
+    let c = rune_theme_opencode::kit(dark).c;
+    Theme {
+        bg: c.page,
+        card: c.bg_base,
+        card_border: c.border_muted,
+        text: c.text_base,
+        text_secondary: c.text_muted,
+        separator: c.border_muted,
+        control_track: c.layer_02,
+        control_off: c.border_base,
+        indicator: c.bg_accent,
+        knob: c.knob,
+        hover: c.hover,
+        press: c.pressed,
+        shadow: c.black.alpha(if dark { 0.42 } else { 0.16 }),
+        shadow_soft: c.black.alpha(if dark { 0.28 } else { 0.07 }),
+        edge: c.border_strong,
+        knob_shadow: c.black.alpha(0.3),
+    }
+}
 
 /// Healthy / ready / running.
 pub fn good() -> rune::Color {
@@ -50,5 +78,20 @@ pub fn severity_label(severity: AlertSeverity) -> &'static str {
         AlertSeverity::Critical => "CRITICAL",
         AlertSeverity::Warning => "WARNING",
         AlertSeverity::Info => "INFO",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opencode_tokens_resolve_for_both_appearances() {
+        // `kit()` panics on a missing token, so this is a smoke test that the
+        // bundled theme.json still matches the palette we read from.
+        let dark = theme(true);
+        let light = theme(false);
+        assert_ne!(dark.bg, light.bg);
+        assert_ne!(dark.text, light.text);
     }
 }

@@ -57,16 +57,18 @@ impl KubeClient {
         pod: &str,
         container: Option<&str>,
         tail_lines: i64,
+        previous: bool,
     ) -> Result<Vec<LogLine>> {
         let api: Api<Pod> = Api::namespaced(self.client().clone(), namespace);
         let params = LogParams {
             container: container.map(str::to_string),
             tail_lines: Some(tail_lines),
             timestamps: true,
+            previous,
             ..Default::default()
         };
 
-        let raw = api.logs(pod, &params).await.map_err(Error::KubeClient)?;
+        let raw = api.logs(pod, &params).await.map_err(Error::from)?;
         let container_name = container.unwrap_or(pod).to_string();
 
         Ok(raw
@@ -90,19 +92,20 @@ impl KubeClient {
         namespace: &str,
         pod: &str,
         container: Option<&str>,
+        previous: bool,
     ) -> Result<mpsc::Receiver<LogLine>> {
         let api: Api<Pod> = Api::namespaced(self.client().clone(), namespace);
         let params = LogParams {
             container: container.map(str::to_string),
-            follow: true,
+            // Previous-instance logs are a finite snapshot: the API rejects
+            // `follow` together with `previous`.
+            follow: !previous,
+            previous,
             timestamps: true,
             ..Default::default()
         };
 
-        let stream = api
-            .log_stream(pod, &params)
-            .await
-            .map_err(Error::KubeClient)?;
+        let stream = api.log_stream(pod, &params).await.map_err(Error::from)?;
         let (tx, rx) = mpsc::channel(512);
         let container_name = container.unwrap_or(pod).to_string();
 

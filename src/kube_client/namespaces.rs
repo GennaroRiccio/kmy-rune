@@ -21,10 +21,7 @@ impl KubeClient {
     #[instrument(skip(self))]
     pub async fn list_namespace_summaries(&self) -> Result<Vec<NamespaceSummary>> {
         let api: Api<Namespace> = Api::all(self.client().clone());
-        let ns = api
-            .list(&Default::default())
-            .await
-            .map_err(Error::KubeClient)?;
+        let ns = api.list(&Default::default()).await.map_err(Error::from)?;
         Ok(ns.items.into_iter().map(namespace_to_summary).collect())
     }
 }

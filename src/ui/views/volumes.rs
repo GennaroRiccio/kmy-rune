@@ -42,8 +42,7 @@ pub fn view(s: &AppState, t: &tok::Theme) -> El {
         .collect();
 
     let pvc_rows: Vec<El> = s
-        .pvcs
-        .iter()
+        .filtered_pvcs()
         .map(|pvc| {
             row()
                 .w_full()
@@ -117,7 +116,13 @@ pub fn view(s: &AppState, t: &tok::Theme) -> El {
             t,
         ))
         .child(if pvc_rows.is_empty() {
-            empty("No persistent volume claims.", t)
+            match s.selected_namespace.as_deref() {
+                Some(ns) => empty(
+                    &format!("No persistent volume claims in namespace {ns}."),
+                    t,
+                ),
+                None => empty("No persistent volume claims.", t),
+            }
         } else {
             table_body(pvc_rows)
         })

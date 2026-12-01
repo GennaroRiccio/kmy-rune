@@ -13,7 +13,7 @@ path = "src/lib.rs"
 
 [dependencies]
 # Kubernetes client
-kube = { version = "5.2", default-features = false, features = ["derive", "runtime", "client", "rustls-tls", "aws-lc-rs"] }
+kube = { version = "5.2", default-features = false, features = ["derive", "runtime", "client", "rustls-tls", "aws-lc-rs", "ws"] }
 kube-runtime = "5.2"
 k8s-openapi = { version = "0.29", features = ["v1_33"] }
 
@@ -57,6 +57,9 @@ dashmap = "6"
 # use the same URL and rev. Bump by reading Rune's root Cargo.toml at the new
 # rev: https://github.com/anomalyco/rune/blob/dev/crates/rune/README.md#depending-on-rune
 rune = { git = "https://github.com/anomalyco/rune", rev = "a781228377ff30e0335d26a5ed57d6c16e78d3c0" }
+# Same rev, same repo: the generic widget kit and the OpenCode design tokens.
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "a781228377ff30e0335d26a5ed57d6c16e78d3c0" }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "a781228377ff30e0335d26a5ed57d6c16e78d3c0" }
 
 [patch.crates-io]
 winit = { git = "https://github.com/anomalyco/rune", rev = "a781228377ff30e0335d26a5ed57d6c16e78d3c0" }

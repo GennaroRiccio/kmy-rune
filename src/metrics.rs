@@ -54,6 +54,30 @@ impl MetricsHistory {
     }
 }
 
+/// One resource's time series, ready for the UI's sparklines.
+#[derive(Debug, Clone)]
+pub struct MetricSeries {
+    /// Resource name (`worker-1` for nodes).
+    pub key: String,
+    pub samples: Vec<MetricsSample>,
+}
+
+/// Current usage for one pod, used by the "top pods" table.
+#[derive(Debug, Clone)]
+pub struct PodUsage {
+    pub namespace: String,
+    pub name: String,
+    pub cpu_millicores: u64,
+    pub memory_bytes: u64,
+}
+
+/// A cheap copy of the store handed to the UI thread, which cannot `.await`.
+#[derive(Debug, Clone, Default)]
+pub struct MetricsSnapshot {
+    pub nodes: Vec<MetricSeries>,
+    pub pods: Vec<PodUsage>,
+}
+
 /// Cluster-wide metrics store.
 pub struct MetricsCollector {
     kube: Arc<KubeClient>,
@@ -219,6 +243,41 @@ impl MetricsCollector {
                 });
             }
         }
+    }
+
+    /// Copy the store into a UI-friendly snapshot.
+    ///
+    /// Nodes keep their full history (there are few of them); pods keep only their
+    /// latest sample, sorted by CPU so the view can show a "top pods" table.
+    pub async fn snapshot(&self) -> MetricsSnapshot {
+        let store = self.store.read().await;
+        let mut nodes = Vec::new();
+        let mut pods = Vec::new();
+
+        for (key, history) in store.iter() {
+            if let Some(name) = key.strip_prefix("node/") {
+                nodes.push(MetricSeries {
+                    key: name.to_string(),
+                    samples: history.history().iter().cloned().collect(),
+                });
+            } else if let Some(rest) = key.strip_prefix("pod/") {
+                let Some(latest) = history.latest() else {
+                    continue;
+                };
+                let (namespace, name) = rest.split_once('/').unwrap_or(("default", rest));
+                pods.push(PodUsage {
+                    namespace: namespace.to_string(),
+                    name: name.to_string(),
+                    cpu_millicores: latest.cpu_millicores,
+                    memory_bytes: latest.memory_bytes,
+                });
+            }
+        }
+
+        nodes.sort_by_key(|series| series.key.clone());
+        pods.sort_by_key(|pod| std::cmp::Reverse(pod.cpu_millicores));
+
+        MetricsSnapshot { nodes, pods }
     }
 }
 

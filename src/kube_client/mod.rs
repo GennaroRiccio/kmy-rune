@@ -4,6 +4,7 @@
 
 pub mod deployments;
 pub mod events;
+pub mod exec;
 pub mod logs;
 pub mod namespaces;
 pub mod nodes;
@@ -46,10 +47,7 @@ impl KubeClient {
 
     /// Test that the cluster is reachable.
     pub async fn health_check(&self) -> KmyResult<()> {
-        self.client
-            .apiserver_version()
-            .await
-            .map_err(Error::KubeClient)?;
+        self.client.apiserver_version().await.map_err(Error::from)?;
         Ok(())
     }
 
