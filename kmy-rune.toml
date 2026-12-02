@@ -1,6 +1,7 @@
 [kubernetes]
 default_namespace = "default"
-context = "my-context"
+# Leave unset to use the kubeconfig's current context; set a name to pin one.
+# context = "my-context"
 request_timeout_secs = 30
 
 [ui]

@@ -2,6 +2,9 @@
 //!
 //! Entry point for the native GUI application.
 
+// Hide the console window on Windows release builds; the GUI is the interface.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -35,6 +38,11 @@ struct Args {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+
+    // rustls needs one process-wide crypto provider. Install ring explicitly:
+    // it builds with a plain C compiler on every platform, where aws-lc needs
+    // CMake and (on Windows) NASM.
+    let _ = rustls::crypto::ring::default_provider().install_default();
 
     // Initialize tracing
     let fmt_layer = if args.json_logs {

@@ -24,6 +24,7 @@ use super::theme;
 /// Root view: top bar, sidebar, and the active tab.
 pub fn root_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     let t = theme::theme(s.dark);
+
     let mut root = col()
         .w_full()
         .h_full()
