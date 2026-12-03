@@ -3,11 +3,13 @@ name: Rust
 on:
   push:
     branches: [ "master" ]
+    tags: [ "v*" ]
   pull_request:
     branches: [ "master" ]
 
 env:
   CARGO_TERM_COLOR: always
+  BIN_NAME: nome-del-tuo-binario   # <-- metti il nome del binario (package name in Cargo.toml)
 
 jobs:
   build:
@@ -60,3 +62,77 @@ jobs:
 
     - name: Clippy
       run: cargo clippy --all-targets
+
+  package:
+    name: package (${{ matrix.artifact }})
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, lint]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: linux-x86_64
+          - os: windows-latest
+            artifact: windows-x86_64
+          - os: macos-latest
+            artifact: macos-arm64
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install Linux build dependencies
+      if: runner.os == 'Linux'
+      run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev libwayland-dev
+
+    - name: Set up Rust
+      uses: dtolnay/rust-toolchain@stable
+
+    - name: Cache cargo
+      uses: Swatinem/rust-cache@v2
+
+    - name: Build release
+      run: cargo build --release --verbose
+
+    - name: Package
+      shell: bash
+      run: |
+        NAME="${BIN_NAME}-${GITHUB_REF_NAME}-${{ matrix.artifact }}"
+        mkdir -p dist
+        if [ "$RUNNER_OS" = "Windows" ]; then
+          cp "target/release/${BIN_NAME}.exe" dist/
+          7z a "${NAME}.zip" ./dist/*
+          echo "ASSET=${NAME}.zip" >> "$GITHUB_ENV"
+        else
+          cp "target/release/${BIN_NAME}" dist/
+          tar -czf "${NAME}.tar.gz" -C dist .
+          echo "ASSET=${NAME}.tar.gz" >> "$GITHUB_ENV"
+        fi
+
+    - name: Upload artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ matrix.artifact }}
+        path: ${{ env.ASSET }}
+        if-no-files-found: error
+
+  release:
+    name: publish release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+    - name: Download artifacts
+      uses: actions/download-artifact@v4
+      with:
+        path: dist
+        merge-multiple: true
+
+    - name: Create GitHub Release
+      uses: softprops/action-gh-release@v2
+      with:
+        files: dist/*
+        generate_release_notes: true
