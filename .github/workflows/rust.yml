@@ -9,7 +9,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  BIN_NAME: nome-del-tuo-binario   # <-- metti il nome del binario (package name in Cargo.toml)
+  BIN_NAME: kmy-rune
 
 jobs:
   build:
