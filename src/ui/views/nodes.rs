@@ -11,8 +11,7 @@ use crate::ui::views::table_body;
 
 pub fn view(s: &AppState, t: &tok::Theme) -> El {
     let rows: Vec<El> = s
-        .nodes
-        .iter()
+        .filtered_nodes()
         .map(|node| {
             let (label, color) = status(&node.status);
             let cordoned = node.status == NodeStatus::SchedulingDisabled;
@@ -25,6 +24,7 @@ pub fn view(s: &AppState, t: &tok::Theme) -> El {
                 .py(6.0)
                 .items_center()
                 .hover_fill(t.hover)
+                .key(node.name.clone())
                 .child(cell(&node.name, 260.0, t))
                 .child(el().w(130.0).child(pill(label, color)))
                 .child(cell_muted(roles(&node.roles), 140.0, t))
@@ -81,7 +81,12 @@ pub fn view(s: &AppState, t: &tok::Theme) -> El {
             t,
         ))
         .child(if rows.is_empty() {
-            empty("No nodes visible with the current credentials.", t)
+            let message = if s.search_query.trim().is_empty() {
+                "No nodes visible with the current credentials.".to_string()
+            } else {
+                format!("No nodes match \"{}\".", s.search_query.trim())
+            };
+            empty(&message, t)
         } else {
             table_body(rows)
         })

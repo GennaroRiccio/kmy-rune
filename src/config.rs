@@ -367,6 +367,8 @@ fn config_dir() -> Option<PathBuf> {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct UiStateFile {
     theme: Option<ThemeMode>,
+    /// Namespace filter chosen in the UI.
+    namespace: Option<String>,
 }
 
 /// Read the theme chosen at runtime, if one was ever saved.
@@ -387,6 +389,49 @@ pub fn load_theme_preference_from(path: &Path) -> Option<ThemeMode> {
 }
 
 /// Save the theme chosen at runtime to the default UI state file.
+/// Read the namespace filter chosen at runtime, if one was ever saved.
+pub fn load_namespace_preference() -> Option<String> {
+    let path = ui_state_path()?;
+    load_namespace_preference_from(&path)
+}
+
+/// Read a saved namespace filter from an explicit path.
+pub fn load_namespace_preference_from(path: &Path) -> Option<String> {
+    if !path.is_file() {
+        return None;
+    }
+    Figment::new()
+        .merge(Toml::file(path))
+        .extract::<UiStateFile>()
+        .ok()?
+        .namespace
+}
+
+/// Save the theme and the namespace filter together.
+///
+/// Both live in the same file, so every write carries the other value:
+/// writing one alone would silently drop the other on the next launch.
+pub fn save_ui_state_to(
+    path: &Path,
+    theme: ThemeMode,
+    namespace: Option<&str>,
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let value = match theme {
+        ThemeMode::Light => "light",
+        ThemeMode::Dark => "dark",
+        ThemeMode::System => "system",
+    };
+    let mut text = format!("theme = \"{value}\"\n");
+    if let Some(namespace) = namespace {
+        // Namespace names are DNS labels, so they need no escaping.
+        text.push_str(&format!("namespace = \"{namespace}\"\n"));
+    }
+    std::fs::write(path, text)
+}
+
 pub fn save_theme_preference(mode: ThemeMode) -> std::io::Result<()> {
     let path = ui_state_path().ok_or_else(|| {
         std::io::Error::new(
@@ -402,12 +447,9 @@ pub fn save_theme_preference_to(path: &Path, mode: ThemeMode) -> std::io::Result
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let value = match mode {
-        ThemeMode::Light => "light",
-        ThemeMode::Dark => "dark",
-        ThemeMode::System => "system",
-    };
-    std::fs::write(path, format!("theme = \"{value}\"\n"))
+    // Keep whatever namespace filter is already stored: the file holds both.
+    let namespace = load_namespace_preference_from(path);
+    save_ui_state_to(path, mode, namespace.as_deref())
 }
 
 impl Default for KubernetesConfig {
@@ -480,6 +522,27 @@ mod tests {
         let config = AppConfig::default();
         assert_eq!(config.kubernetes.default_namespace, "default");
         assert_eq!(config.ui.window_width, 1400.0);
+    }
+
+    #[test]
+    fn ui_state_round_trips_theme_and_namespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ui-state.toml");
+
+        save_ui_state_to(&path, ThemeMode::Dark, Some("staging")).unwrap();
+        assert_eq!(load_theme_preference_from(&path), Some(ThemeMode::Dark));
+        assert_eq!(
+            load_namespace_preference_from(&path),
+            Some("staging".to_string())
+        );
+
+        // Saving the theme alone must keep the stored namespace.
+        save_theme_preference_to(&path, ThemeMode::Light).unwrap();
+        assert_eq!(load_theme_preference_from(&path), Some(ThemeMode::Light));
+        assert_eq!(
+            load_namespace_preference_from(&path),
+            Some("staging".to_string())
+        );
     }
 
     #[test]

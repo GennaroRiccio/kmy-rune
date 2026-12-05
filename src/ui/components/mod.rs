@@ -1,7 +1,7 @@
 //! Small reusable Rune element builders shared by the views.
 
 use rune::tok::{self, type_};
-use rune::{Color, El, el, row, text};
+use rune::{Color, Edge, El, SpringPair, Transition, el, row, text};
 
 /// A coloured status pill.
 pub fn pill(label: &str, color: Color) -> El {
@@ -26,6 +26,19 @@ pub fn button(label: &str, t: &tok::Theme) -> El {
         .press_fill(t.press)
         .focusable(true)
         .child(label)
+}
+
+/// Wrap a detail panel so it slides in from the bottom edge and fades.
+///
+/// The panel stays in flow while it leaves, so its slot collapses with the
+/// animation and the table above grows back smoothly instead of jumping.
+pub fn detail_panel(panel: El) -> El {
+    panel.key("detail-panel").transition(
+        Transition::move_edge(Edge::Bottom)
+            .combined(Transition::opacity())
+            .springs(SpringPair::new(tok::motion::SETTLE, tok::motion::SNAP_EXIT))
+            .hold_layout(),
+    )
 }
 
 /// Section heading inside a card.

@@ -18,9 +18,19 @@ use tokio::time::MissedTickBehavior;
 use crate::alerting::{Alert, AlertManager};
 use crate::config::AppConfig;
 use crate::kube_client::{
-    KubeClient, deployments::DeploymentSummary, events::EventSummary, logs::LogLine,
-    namespaces::NamespaceSummary, nodes::NodeSummary, pods::PodSummary, services::ServiceSummary,
-    volumes::PvSummary, volumes::PvcSummary,
+    KubeClient,
+    deployments::DeploymentSummary,
+    events::EventSummary,
+    gateway::{GatewaySummary, HttpRouteSummary},
+    logs::LogLine,
+    namespaces::NamespaceSummary,
+    networking::{EndpointSummary, IngressSummary},
+    networkpolicies::NetworkPolicySummary,
+    nodes::NodeSummary,
+    pods::{PodDetail, PodSummary},
+    services::ServiceSummary,
+    volumes::PvSummary,
+    volumes::PvcSummary,
 };
 use crate::metrics::{MetricsCollector, MetricsSnapshot};
 
@@ -37,6 +47,13 @@ pub enum Update {
     Pods(Vec<PodSummary>),
     Deployments(Vec<DeploymentSummary>),
     Services(Vec<ServiceSummary>),
+    Ingresses(Vec<IngressSummary>),
+    Endpoints(Vec<EndpointSummary>),
+    NetworkPolicies(Vec<NetworkPolicySummary>),
+    /// Whether the Gateway API CRDs are installed on the cluster.
+    GatewayApiSupported(bool),
+    Gateways(Vec<GatewaySummary>),
+    HttpRoutes(Vec<HttpRouteSummary>),
     Volumes {
         pvs: Vec<PvSummary>,
         pvcs: Vec<PvcSummary>,
@@ -44,6 +61,10 @@ pub enum Update {
     Events(Vec<EventSummary>),
     Alerts(Vec<Alert>),
     Metrics(MetricsSnapshot),
+    /// Describe data and manifest for the pod detail panel.
+    PodDetail(Box<PodDetail>),
+    /// That fetch failed (deleted pod, permissions, …).
+    PodDetailFailed(String),
     /// A manifest failed to apply; carries the text so the editor can reopen.
     ManifestError {
         namespace: String,
@@ -56,6 +77,10 @@ pub enum Update {
     ContainerFile(String),
     /// That read failed (missing file, no shell in the image, …).
     ContainerFileError(String),
+    /// A UI command finished successfully; carries the message to show.
+    ActionDone(String),
+    /// A UI command failed; carries the error to show.
+    ActionFailed(String),
 }
 
 /// Long-lived handles the worker and the UI share.
@@ -73,6 +98,11 @@ static COMMANDS_TX: OnceLock<tokio_mpsc::UnboundedSender<UiEvent>> = OnceLock::n
 /// Dropping this sender cancels the running log stream.
 static LOG_STREAM_CANCEL: OnceLock<tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>> =
     OnceLock::new();
+/// Gateway API discovery: 0 = unknown, 1 = installed, 2 = absent.
+///
+/// Once the CRDs are known to be missing the API is not queried again, so a
+/// cluster without them costs nothing on every refresh.
+static GATEWAY_API: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Handles installed before the window opens.
 pub fn backend() -> &'static Backend {
@@ -190,6 +220,21 @@ pub async fn refresh_all() {
         Ok(services) => send_update(Update::Services(services)),
         Err(error) => send_update(Update::Error(format!("services: {error}"))),
     }
+    match kube.list_ingresses().await {
+        Ok(ingresses) => send_update(Update::Ingresses(ingresses)),
+        Err(error) => send_update(Update::Error(format!("ingresses: {error}"))),
+    }
+    // EndpointSlices may be forbidden by a read-only role; a missing list only
+    // hides the diagnostics, so keep the error out of the banner.
+    match kube.list_endpoints().await {
+        Ok(endpoints) => send_update(Update::Endpoints(endpoints)),
+        Err(error) => tracing::warn!("endpoints: {error}"),
+    }
+    match kube.list_network_policies().await {
+        Ok(policies) => send_update(Update::NetworkPolicies(policies)),
+        Err(error) => send_update(Update::Error(format!("network policies: {error}"))),
+    }
+    refresh_gateway_api().await;
     let pvs = kube.list_persistent_volumes().await;
     let pvcs = kube.list_pvcs(None).await;
     match (pvs, pvcs) {
@@ -210,6 +255,38 @@ pub async fn refresh_all() {
 
     evaluate_alerts().await;
     send_update(Update::Loading(false));
+}
+
+/// Load Gateway API resources when the CRDs are installed.
+///
+/// The API is optional: a 404 means the cluster has no Gateway API and the UI
+/// simply hides the tabs. Once that is known, later refreshes skip the call.
+async fn refresh_gateway_api() {
+    use std::sync::atomic::Ordering;
+
+    if GATEWAY_API.load(Ordering::Relaxed) == 2 {
+        return;
+    }
+    let kube = backend().kube.clone();
+    match kube.list_gateways().await {
+        Ok(Some(gateways)) => {
+            GATEWAY_API.store(1, Ordering::Relaxed);
+            send_update(Update::GatewayApiSupported(true));
+            send_update(Update::Gateways(gateways));
+            match kube.list_http_routes().await {
+                Ok(Some(routes)) => send_update(Update::HttpRoutes(routes)),
+                Ok(None) => send_update(Update::HttpRoutes(Vec::new())),
+                Err(error) => tracing::warn!("http routes: {error}"),
+            }
+        }
+        Ok(None) => {
+            GATEWAY_API.store(2, Ordering::Relaxed);
+            send_update(Update::GatewayApiSupported(false));
+        }
+        // Forbidden is not "absent": a later refresh with better credentials
+        // may succeed, so the discovery stays open and only a warning is logged.
+        Err(error) => tracing::warn!("gateways: {error}"),
+    }
 }
 
 async fn evaluate_alerts() {
@@ -251,6 +328,19 @@ async fn handle_command(command: UiEvent) -> Result<String, Error> {
             .restart_deployment(&namespace, &name)
             .await
             .map(|()| format!("restarted {namespace}/{name}")),
+        UiEvent::DeleteDeployment { namespace, name } => backend
+            .kube
+            .delete_deployment(&namespace, &name)
+            .await
+            .map(|()| format!("deleted {namespace}/{name}")),
+        UiEvent::LoadPodDetail { namespace, name } => {
+            match backend.kube.get_pod_detail(&namespace, &name).await {
+                Ok(detail) => send_update(Update::PodDetail(Box::new(detail))),
+                Err(error) => send_update(Update::PodDetailFailed(error.to_string())),
+            }
+            // Reading one pod does not change the lists.
+            return Ok("".into());
+        }
         UiEvent::DeletePod { namespace, name } => backend
             .kube
             .delete_pod(&namespace, &name)
@@ -266,6 +356,16 @@ async fn handle_command(command: UiEvent) -> Result<String, Error> {
             .uncordon_node(&name)
             .await
             .map(|()| format!("uncordoned {name}")),
+        UiEvent::CreateNamespace { name } => backend
+            .kube
+            .create_namespace(&name)
+            .await
+            .map(|()| format!("created namespace {name}")),
+        UiEvent::DeleteNamespace { name } => backend
+            .kube
+            .delete_namespace(&name)
+            .await
+            .map(|()| format!("deleted namespace {name}")),
         UiEvent::ApplyManifest { namespace, yaml } => {
             match backend.kube.apply_deployment(&namespace, &yaml).await {
                 Ok(_) => Ok(format!("applied manifest in {namespace}")),
@@ -327,12 +427,15 @@ async fn handle_command(command: UiEvent) -> Result<String, Error> {
 
     match result {
         Ok(message) => {
-            tracing::info!("{message}");
+            if !message.is_empty() {
+                tracing::info!("{message}");
+                send_update(Update::ActionDone(message));
+            }
             refresh_all().await;
         }
         Err(error) => {
             tracing::warn!("command failed: {error}");
-            send_update(Update::Error(error.to_string()));
+            send_update(Update::ActionFailed(error.to_string()));
         }
     }
     Ok("".into())

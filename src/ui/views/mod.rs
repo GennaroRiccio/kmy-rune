@@ -3,10 +3,15 @@
 pub mod alerts;
 pub mod app_logs;
 pub mod deployments;
+pub mod endpoints;
 pub mod events;
+pub mod gateways;
+pub mod http_routes;
+pub mod ingress;
 pub mod logs;
 pub mod metrics;
 pub mod namespaces;
+pub mod network_policies;
 pub mod nodes;
 pub mod overview;
 pub mod pods;
@@ -14,7 +19,9 @@ pub mod services;
 pub mod volumes;
 
 use rune::tok::{self, type_};
-use rune::{Cx, El, TextStyle, col, el, row, text, text_input};
+use rune::{
+    Cx, El, LoopSpec, SpringPair, TextStyle, Transition, Vec2, col, el, row, text, text_input,
+};
 use rune_kit::{Sidebar, SidebarRow, SidebarSection, Toolbar};
 
 use super::components::{button, pill};
@@ -41,11 +48,14 @@ pub fn root_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 .child(content(s, &t)),
         );
 
-    if let Some(bar) = confirm_bar(s, &t) {
-        root = root.child(bar);
+    for overlay in confirm_overlays(s, &t) {
+        root = root.child(overlay);
     }
     if s.ns_menu_open {
         root = root.child(ns_menu(s, &t));
+    }
+    if let Some(toasts) = toast_layer(s) {
+        root = root.child(toasts);
     }
     root
 }
@@ -58,9 +68,15 @@ fn ns_menu(s: &AppState, t: &tok::Theme) -> El {
     }
 
     col()
+        .key("ns-menu")
         .pin(None, Some(52.0), Some(100.0), None)
         .w(260.0)
         .max_h(380.0)
+        // Pops out of the toolbar button's corner, the way a menu should.
+        .motion(tok::motion::SNAP)
+        .transition(
+            Transition::scale_anchor(0.96, Vec2::new(1.0, 0.0)).combined(Transition::opacity()),
+        )
         .padding(tok::space::S2)
         .gap(tok::space::S2)
         .radius(tok::radius::SM)
@@ -127,7 +143,7 @@ fn top_bar(s: &AppState, t: &tok::Theme) -> El {
     let search = text_input(&s.search_edit, TextStyle::new(13.0, 400.0))
         .single_line()
         .label("Search")
-        .placeholder("Search pods & events…", t.text_secondary)
+        .placeholder("Search resources…", t.text_secondary)
         .w(200.0)
         .px(tok::space::S2)
         .py(5.0)
@@ -146,7 +162,13 @@ fn top_bar(s: &AppState, t: &tok::Theme) -> El {
     }));
 
     if s.loading {
-        bar = bar.trailing(pill("Refreshing…", super::theme::info()));
+        // A slow pulse, so a refresh that takes a moment reads as work in
+        // progress instead of a frozen screen. Loops keep running across
+        // poll-driven commits, unlike transitions.
+        bar = bar.trailing(
+            pill("Refreshing…", super::theme::info())
+                .looping(LoopSpec::opacity(1.2, 0.0, 0.55, 1.0)),
+        );
     }
     if s.critical_alert_count() > 0 {
         bar = bar.trailing(pill(
@@ -181,6 +203,10 @@ fn sidebar(s: &AppState, t: &tok::Theme) -> El {
 
     let mut section = SidebarSection::new("Cluster");
     for tab in NavTab::ALL {
+        // Gateway API tabs only exist on clusters that serve the CRDs.
+        if tab.needs_gateway_api() && !s.gateway_api {
+            continue;
+        }
         let row = SidebarRow::new(tab.label())
             .selected(s.active_tab == tab)
             .on_select(move |st: &mut AppState, _tx: &mut rune::Tx| {
@@ -209,80 +235,149 @@ fn sidebar(s: &AppState, t: &tok::Theme) -> El {
 }
 
 fn content(s: &AppState, t: &tok::Theme) -> El {
-    // Full-area dialogs take over the content pane while open.
-    let view = if s.file_dialog.is_some() {
-        logs::file_editor(s, t)
+    // Full-area dialogs take over the content pane while open. The key tells
+    // the diff that a different screen arrived, so the presence transition
+    // below fades the old one out instead of morphing one table into another.
+    let (key, view) = if s.file_dialog.is_some() {
+        ("file-editor", logs::file_editor(s, t))
     } else if s.deploy_dialog.is_some() {
-        deployments::deploy_editor(s, t)
+        ("deploy-editor", deployments::deploy_editor(s, t))
     } else {
-        match s.active_tab {
-            NavTab::Overview => overview::view(s, t),
-            NavTab::Nodes => nodes::view(s, t),
-            NavTab::Namespaces => namespaces::view(s, t),
-            NavTab::Pods => pods::view(s, t),
-            NavTab::Deployments => deployments::view(s, t),
-            NavTab::Services => services::view(s, t),
-            NavTab::Volumes => volumes::view(s, t),
-            NavTab::Metrics => metrics::view(s, t),
-            NavTab::Logs => logs::view(s, t),
-            NavTab::AppLogs => app_logs::view(s, t),
-            NavTab::Events => events::view(s, t),
-            NavTab::Alerts => alerts::view(s, t),
-        }
+        (
+            s.active_tab.label(),
+            match s.active_tab {
+                NavTab::Overview => overview::view(s, t),
+                NavTab::Nodes => nodes::view(s, t),
+                NavTab::Namespaces => namespaces::view(s, t),
+                NavTab::Pods => pods::view(s, t),
+                NavTab::Deployments => deployments::view(s, t),
+                NavTab::Services => services::view(s, t),
+                NavTab::Ingresses => ingress::view(s, t),
+                NavTab::Endpoints => endpoints::view(s, t),
+                NavTab::NetworkPolicies => network_policies::view(s, t),
+                NavTab::Volumes => volumes::view(s, t),
+                NavTab::Metrics => metrics::view(s, t),
+                NavTab::Logs => logs::view(s, t),
+                NavTab::AppLogs => app_logs::view(s, t),
+                NavTab::Events => events::view(s, t),
+                NavTab::Alerts => alerts::view(s, t),
+                NavTab::Gateways => gateways::view(s, t),
+                NavTab::HttpRoutes => http_routes::view(s, t),
+            },
+        )
     };
 
     el().grow(1.0)
         .min_h(0.0)
         .min_w(0.0)
         .padding(tok::space::S6)
-        .child(view)
+        .child(
+            // A tab switch is a user action, so the entrance plays: the new
+            // screen rises 6 pt while it fades in. Poll-driven refreshes are
+            // unprompted commits and still land instantly.
+            view.key(key).transition(
+                Transition::offset(0.0, 6.0)
+                    .combined(Transition::opacity())
+                    .springs(SpringPair::new(tok::motion::SNAP, tok::motion::SNAP_EXIT)),
+            ),
+        )
 }
 
-fn confirm_bar(s: &AppState, t: &tok::Theme) -> Option<El> {
-    let dialog = s.confirm_dialog.as_ref()?;
-    Some(
-        row()
-            .w_full()
-            .padding(tok::space::S3)
-            .gap(tok::space::S3)
-            .items_center()
-            .fill(t.card)
-            .border_sides([1.0, 0.0, 0.0, 0.0], t.separator)
-            .child(
-                text(format!("{} — {}", dialog.title, dialog.message))
-                    .font(type_::BODY)
-                    .color(t.text)
-                    .truncate(),
-            )
-            .child(el().grow(1.0))
-            .child(
-                button(&dialog.confirm_label, t).on_press(|st: &mut AppState| {
-                    if let Some(dialog) = st.confirm_dialog.take() {
-                        match dialog.action {
-                            super::state::ConfirmAction::DeletePod { namespace, name } => {
-                                st.dispatch(super::state::UiEvent::DeletePod { namespace, name });
-                            }
-                            super::state::ConfirmAction::RestartDeployment { namespace, name } => {
-                                st.dispatch(super::state::UiEvent::RestartDeployment {
-                                    namespace,
-                                    name,
-                                });
-                            }
-                            super::state::ConfirmAction::CordonNode { name } => {
-                                st.dispatch(super::state::UiEvent::CordonNode { name });
-                            }
-                            super::state::ConfirmAction::UncordonNode { name } => {
-                                st.dispatch(super::state::UiEvent::UncordonNode { name });
-                            }
+/// Kit dialog for destructive actions: scrim, message and confirm/cancel.
+fn confirm_overlays(s: &AppState, t: &tok::Theme) -> Vec<El> {
+    let Some(dialog) = s.confirm_dialog.as_ref() else {
+        return Vec::new();
+    };
+    let kit = rune_theme_opencode::kit(s.dark);
+
+    let body = row()
+        .w_full()
+        .gap(tok::space::S2)
+        .items_center()
+        .child(el().grow(1.0))
+        .child(
+            button(&dialog.confirm_label, t).on_press(|st: &mut AppState| {
+                if let Some(dialog) = st.confirm_dialog.take() {
+                    match dialog.action {
+                        super::state::ConfirmAction::DeletePod { namespace, name } => {
+                            st.dispatch(super::state::UiEvent::DeletePod { namespace, name });
+                        }
+                        super::state::ConfirmAction::RestartDeployment { namespace, name } => {
+                            st.dispatch(super::state::UiEvent::RestartDeployment {
+                                namespace,
+                                name,
+                            });
+                        }
+                        super::state::ConfirmAction::DeleteDeployment { namespace, name } => {
+                            st.dispatch(super::state::UiEvent::DeleteDeployment {
+                                namespace,
+                                name,
+                            });
+                        }
+                        super::state::ConfirmAction::CordonNode { name } => {
+                            st.dispatch(super::state::UiEvent::CordonNode { name });
+                        }
+                        super::state::ConfirmAction::UncordonNode { name } => {
+                            st.dispatch(super::state::UiEvent::UncordonNode { name });
+                        }
+                        super::state::ConfirmAction::DeleteNamespace { name } => {
+                            st.dispatch(super::state::UiEvent::DeleteNamespace { name });
                         }
                     }
-                }),
-            )
-            .child(
-                button(&dialog.cancel_label, t).on_press(|st: &mut AppState| {
-                    st.confirm_dialog = None;
-                }),
-            ),
+                }
+            }),
+        )
+        .child(
+            button(&dialog.cancel_label, t).on_press(|st: &mut AppState| {
+                st.confirm_dialog = None;
+            }),
+        );
+
+    let mut layer = Vec::new();
+    rune_kit::Dialog::new("confirm-dialog", dialog.title.clone())
+        .open(true)
+        .description(dialog.message.clone())
+        .width(420.0)
+        .fit()
+        .on_close(|st: &mut AppState| st.confirm_dialog = None)
+        .child(body)
+        .build(kit, &mut layer);
+
+    // The kit fades the dialog in; a confirm is an interruption, so the panel
+    // also scales up from 96% on a spring with a little bounce. Only the layer
+    // is scaled, not the scrim pushed before it, and the panel is centred, so
+    // it grows about its own middle.
+    if let Some(dialog_layer) = layer.pop() {
+        layer.push(
+            dialog_layer
+                .transition(Transition::scale(0.96).combined(Transition::opacity()))
+                .transition_motion(tok::motion::POP, tok::motion::POP_EXIT),
+        );
+    }
+    layer
+}
+
+/// Transient results of cluster actions, stacked in the bottom-right corner.
+fn toast_layer(s: &AppState) -> Option<El> {
+    if s.toasts.is_empty() {
+        return None;
+    }
+    let kit = rune_theme_opencode::kit(s.dark);
+    let mut stack = col().w_full().gap(tok::space::S2);
+    for toast in &s.toasts {
+        let id = toast.id;
+        let mut item = rune_kit::Toast::new(format!("toast-{id}"), toast.title.clone())
+            .closable()
+            .on_close(move |st: &mut AppState| st.dismiss_toast(id));
+        if let Some(detail) = &toast.detail {
+            item = item.description(detail.clone());
+        }
+        stack = stack.child(item.build(kit));
+    }
+    Some(
+        el().pin(None, None, Some(20.0), Some(20.0))
+            .w(340.0)
+            .child(stack),
     )
 }
 
@@ -296,7 +391,19 @@ pub(crate) fn table_body(rows: Vec<El>) -> El {
         .scroll(rune::ScrollSpec::default());
 
     for row in rows {
-        body = body.child(row);
+        // Each row carries a key (namespace/name), so a filter change or a
+        // namespace switch mounts a new row instead of reusing the old one:
+        // it rises a few points and fades in. Exits are instant, so a
+        // shrinking list never draws ghost rows.
+        body = body.child(
+            row.transition(
+                Transition::asymmetric(
+                    Transition::offset(0.0, 4.0).combined(Transition::opacity()),
+                    Transition::none(),
+                )
+                .springs(SpringPair::new(tok::motion::SNAP, tok::motion::SNAP_EXIT)),
+            ),
+        );
     }
     body
 }

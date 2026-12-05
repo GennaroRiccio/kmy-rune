@@ -3,7 +3,7 @@
 use k8s_openapi::api::apps::v1::Deployment;
 use kube::{
     Api, ResourceExt,
-    api::{Patch, PatchParams},
+    api::{DeleteParams, Patch, PatchParams},
 };
 use serde::{Deserialize, Serialize};
 use tracing::instrument;
@@ -71,6 +71,19 @@ impl KubeClient {
             "spec": { "replicas": replicas }
         });
         api.patch(name, &PatchParams::apply("kmy-rune"), &Patch::Merge(&patch))
+            .await
+            .map_err(Error::from)?;
+        Ok(())
+    }
+
+    /// Delete a deployment.
+    ///
+    /// Its ReplicaSets and pods go with it, unless they carry the
+    /// `orphan` propagation policy, so the confirmation says so.
+    #[instrument(skip(self))]
+    pub async fn delete_deployment(&self, namespace: &str, name: &str) -> Result<()> {
+        let api: Api<Deployment> = Api::namespaced(self.client().clone(), namespace);
+        api.delete(name, &DeleteParams::default())
             .await
             .map_err(Error::from)?;
         Ok(())

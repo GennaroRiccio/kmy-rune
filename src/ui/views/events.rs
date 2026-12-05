@@ -4,10 +4,11 @@ use rune::tok::{self, type_};
 use rune::{El, col, el, row, text};
 
 use crate::kube_client::events::{EventSummary, EventType};
-use crate::ui::components::{age, button, card, cell, cell_muted, empty, pill, table_header};
+use crate::ui::components::{
+    age, button, card, cell, cell_muted, detail_panel, empty, pill, table_header,
+};
 use crate::ui::state::AppState;
 use crate::ui::theme;
-use crate::ui::views::table_body;
 
 const COL_TYPE: f32 = 95.0;
 const COL_NAMESPACE: f32 = 130.0;
@@ -16,6 +17,7 @@ const COL_OBJECT: f32 = 220.0;
 const COL_COUNT: f32 = 55.0;
 const COL_MESSAGE: f32 = 340.0;
 const COL_AGE: f32 = 60.0;
+const EVENT_ROW_HEIGHT: f32 = 29.0;
 
 pub fn view(s: &AppState, t: &tok::Theme) -> El {
     let filtered: Vec<&EventSummary> = s.filtered_events().collect();
@@ -26,16 +28,12 @@ pub fn view(s: &AppState, t: &tok::Theme) -> El {
         .filter(|e| e.event_type == EventType::Warning)
         .count();
 
-    let rows: Vec<El> = filtered
-        .into_iter()
-        .map(|ev| {
-            let selected = s
-                .selected_event
-                .as_ref()
-                .is_some_and(|(ns, name)| ns == &ev.namespace && name == &ev.name);
-            event_row(ev, selected, t)
-        })
-        .collect();
+    // The virtual row builder is `'static`: the rows live in an Arc and the
+    // theme is captured by value (it is Copy).
+    let events: std::sync::Arc<Vec<EventSummary>> =
+        std::sync::Arc::new(filtered.into_iter().cloned().collect());
+    let count = events.len();
+    let theme = *t;
 
     let toggle_label = if s.events_warnings_only {
         "Show all"
@@ -86,10 +84,39 @@ pub fn view(s: &AppState, t: &tok::Theme) -> El {
             ],
             t,
         ))
-        .child(if rows.is_empty() {
+        .child(if count == 0 {
             empty(empty_message, t)
         } else {
-            table_body(rows)
+            let keys = std::sync::Arc::clone(&events);
+            let build = std::sync::Arc::clone(&events);
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(rune::ScrollSpec::default())
+                .child(
+                    col()
+                        .key("event-rows")
+                        .growth(rune::GrowthSpec::default())
+                        .virtual_rows(
+                            count,
+                            EVENT_ROW_HEIGHT,
+                            move |_state: &AppState, index| {
+                                let ev = &keys[index];
+                                format!("{}/{}", ev.namespace, ev.name).into()
+                            },
+                            move |state: &AppState, index| {
+                                // Selection lives in the state, so it stays right
+                                // even when row indices shift.
+                                let ev = &build[index];
+                                let selected =
+                                    state.selected_event.as_ref().is_some_and(|(ns, name)| {
+                                        ns == &ev.namespace && name == &ev.name
+                                    });
+                                event_row(ev, selected, &theme)
+                            },
+                        ),
+                )
         });
 
     let mut root = col()
@@ -101,7 +128,7 @@ pub fn view(s: &AppState, t: &tok::Theme) -> El {
         .child(table);
 
     if let Some(selected) = s.selected_event_summary() {
-        root = root.child(event_detail(selected, t));
+        root = root.child(detail_panel(event_detail(selected, t)));
     }
 
     root

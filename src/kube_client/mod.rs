@@ -5,8 +5,11 @@
 pub mod deployments;
 pub mod events;
 pub mod exec;
+pub mod gateway;
 pub mod logs;
 pub mod namespaces;
+pub mod networking;
+pub mod networkpolicies;
 pub mod nodes;
 pub mod pods;
 pub mod services;

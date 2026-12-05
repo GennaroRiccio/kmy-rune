@@ -78,6 +78,11 @@ fn init_state() -> AppState {
     );
     state.app_title = crate::config::format_title_with_version(&backend.config.ui.window_title);
     state.theme_state_path = crate::config::ui_state_path();
+    // Restore the namespace filter; a name that no longer exists is dropped by
+    // the first `Update::Namespaces`.
+    if let Some(namespace) = crate::config::load_namespace_preference() {
+        state.selected_namespace = Some(namespace);
+    }
     state
 }
 
@@ -87,6 +92,11 @@ fn init_state() -> AppState {
 /// without it, nothing would run until the next pointer move.
 fn poll(state: &mut AppState, _clock: f64, tx: &mut Tx) -> bool {
     let mut changed = state.drain_updates();
+
+    // Toasts expire on their own; a changed count is a visible change.
+    let toasts_before = state.toasts.len();
+    state.prune_toasts();
+    changed = changed || state.toasts.len() != toasts_before;
 
     // The tracing layer writes to a global buffer; copy it in when it moved.
     let revision = crate::app_logs::revision();

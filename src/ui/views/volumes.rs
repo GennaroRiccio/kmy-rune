@@ -20,6 +20,7 @@ pub fn view(s: &AppState, t: &tok::Theme) -> El {
                 .py(6.0)
                 .items_center()
                 .hover_fill(t.hover)
+                .key(pv.name.clone())
                 .child(cell(&pv.name, 280.0, t))
                 .child(el().w(120.0).child(pill(
                     &pv.status,
@@ -51,6 +52,7 @@ pub fn view(s: &AppState, t: &tok::Theme) -> El {
                 .py(6.0)
                 .items_center()
                 .hover_fill(t.hover)
+                .key(pvc.name.clone())
                 .child(cell(&pvc.name, 280.0, t))
                 .child(cell_muted(&pvc.namespace, 150.0, t))
                 .child(el().w(120.0).child(pill(

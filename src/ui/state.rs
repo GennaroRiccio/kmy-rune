@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use rune::TextEdit;
 use serde::{Deserialize, Serialize};
@@ -20,10 +21,13 @@ use crate::{
         KubeClient,
         deployments::DeploymentSummary,
         events::{EventSummary, EventType},
+        gateway::{GatewaySummary, HttpRouteSummary},
         logs::LogLine,
         namespaces::NamespaceSummary,
+        networking::{EndpointSummary, IngressBackend, IngressSummary},
+        networkpolicies::NetworkPolicySummary,
         nodes::NodeSummary,
-        pods::{ContainerSummary, PodSummary},
+        pods::{ContainerSummary, PodDetail, PodSummary},
         services::ServiceSummary,
         volumes::{PvSummary, PvcSummary},
     },
@@ -42,29 +46,42 @@ pub enum NavTab {
     Pods,
     Deployments,
     Services,
+    Ingresses,
+    Endpoints,
+    NetworkPolicies,
     Volumes,
     Metrics,
     Logs,
     AppLogs,
     Events,
     Alerts,
+    Gateways,
+    HttpRoutes,
 }
 
 impl NavTab {
     /// Tabs in sidebar order.
-    pub const ALL: [NavTab; 12] = [
+    ///
+    /// `Gateways` and `HttpRoutes` only render when the cluster exposes the
+    /// Gateway API; see [`NavTab::needs_gateway_api`].
+    pub const ALL: [NavTab; 17] = [
         NavTab::Overview,
         NavTab::Nodes,
         NavTab::Namespaces,
         NavTab::Pods,
         NavTab::Deployments,
         NavTab::Services,
+        NavTab::Ingresses,
+        NavTab::Endpoints,
+        NavTab::NetworkPolicies,
         NavTab::Volumes,
         NavTab::Metrics,
         NavTab::Logs,
         NavTab::AppLogs,
         NavTab::Events,
         NavTab::Alerts,
+        NavTab::Gateways,
+        NavTab::HttpRoutes,
     ];
 
     pub fn label(self) -> &'static str {
@@ -75,13 +92,23 @@ impl NavTab {
             NavTab::Pods => "Pods",
             NavTab::Deployments => "Deployments",
             NavTab::Services => "Services",
+            NavTab::Ingresses => "Ingresses",
+            NavTab::Endpoints => "Endpoints",
+            NavTab::NetworkPolicies => "Network Policies",
             NavTab::Volumes => "Volumes",
             NavTab::Metrics => "Metrics",
             NavTab::Logs => "Logs",
             NavTab::AppLogs => "App Logs",
             NavTab::Events => "Events",
             NavTab::Alerts => "Alerts",
+            NavTab::Gateways => "Gateways",
+            NavTab::HttpRoutes => "HTTP Routes",
         }
+    }
+
+    /// Tabs that only make sense when the Gateway API CRDs are installed.
+    pub fn needs_gateway_api(self) -> bool {
+        matches!(self, NavTab::Gateways | NavTab::HttpRoutes)
     }
 }
 
@@ -102,6 +129,11 @@ pub struct AppState {
     pub available_namespaces: Vec<String>,
     /// Whether the namespace picker overlay is open.
     pub ns_menu_open: bool,
+    /// Whether the "new namespace" inline form is open.
+    pub ns_create_open: bool,
+    /// Name typed in that form; kept outside it so the input never points into
+    /// a dialog that may have closed.
+    pub ns_name_edit: TextEdit,
 
     // --- resource lists ---
     pub namespaces: Vec<NamespaceSummary>,
@@ -109,13 +141,32 @@ pub struct AppState {
     pub pods: Vec<PodSummary>,
     pub deployments: Vec<DeploymentSummary>,
     pub services: Vec<ServiceSummary>,
+    pub ingresses: Vec<IngressSummary>,
+    pub endpoints: Vec<EndpointSummary>,
+    pub network_policies: Vec<NetworkPolicySummary>,
     pub pvs: Vec<PvSummary>,
     pub pvcs: Vec<PvcSummary>,
     pub events: Vec<EventSummary>,
 
+    // --- Gateway API (optional; empty when the CRDs are absent) ---
+    pub gateways: Vec<GatewaySummary>,
+    pub http_routes: Vec<HttpRouteSummary>,
+    pub gateway_api: bool,
+
     // --- detail panel ---
     pub selected_pod: Option<String>,
     pub selected_event: Option<(String, String)>,
+    /// Ingress shown in the detail panel, as `(namespace, name)`.
+    pub selected_ingress: Option<(String, String)>,
+    /// NetworkPolicy shown in the detail panel, as `(namespace, name)`.
+    pub selected_network_policy: Option<(String, String)>,
+    /// Pod shown in the Pods detail panel, as `(namespace, name)`.
+    pub selected_pod_detail: Option<(String, String)>,
+    /// Fetched detail for that pod; `None` while loading or when closed.
+    pub pod_detail: Option<PodDetail>,
+    pub pod_detail_loading: bool,
+    /// Whether the panel shows the manifest instead of the describe view.
+    pub pod_detail_manifest: bool,
     pub log_lines: Vec<LogLine>,
     pub log_streaming: bool,
     /// Container followed in the Logs tab; `None` means the pod default.
@@ -150,7 +201,26 @@ pub struct AppState {
     /// points into a dialog that may have closed.
     pub file_path_edit: TextEdit,
     pub confirm_dialog: Option<ConfirmDialogState>,
+    /// Transient action results shown in the corner.
+    pub toasts: Vec<ToastItem>,
+    next_toast_id: u64,
 }
+
+/// One transient notification: the result of a cluster action.
+#[derive(Debug, Clone)]
+pub struct ToastItem {
+    pub id: u64,
+    pub title: String,
+    pub detail: Option<String>,
+    /// Success (true) or failure (false), used to pick the icon colour.
+    pub ok: bool,
+    pub at: Instant,
+}
+
+/// How long a toast stays on screen.
+pub const TOAST_TTL: Duration = Duration::from_secs(6);
+/// How many toasts are kept at once.
+const TOAST_LIMIT: usize = 4;
 
 /// State for the deploy-manifest dialog.
 #[derive(Debug, Clone)]
@@ -215,9 +285,11 @@ pub struct ConfirmDialogState {
 #[derive(Debug, Clone)]
 pub enum ConfirmAction {
     DeletePod { namespace: String, name: String },
+    DeleteDeployment { namespace: String, name: String },
     RestartDeployment { namespace: String, name: String },
     CordonNode { name: String },
     UncordonNode { name: String },
+    DeleteNamespace { name: String },
 }
 
 /// Commands dispatched by event handlers that require async Kubernetes calls.
@@ -238,10 +310,28 @@ pub enum UiEvent {
         namespace: String,
         name: String,
     },
+    /// Fetch a pod's describe data and manifest for the detail panel.
+    LoadPodDetail {
+        namespace: String,
+        name: String,
+    },
+    /// Delete a deployment together with the pods it owns.
+    DeleteDeployment {
+        namespace: String,
+        name: String,
+    },
     CordonNode {
         name: String,
     },
     UncordonNode {
+        name: String,
+    },
+    /// Create an empty namespace.
+    CreateNamespace {
+        name: String,
+    },
+    /// Delete a namespace and everything inside it.
+    DeleteNamespace {
         name: String,
     },
     ApplyManifest {
@@ -283,16 +373,30 @@ impl AppState {
             selected_namespace: None,
             available_namespaces: Vec::new(),
             ns_menu_open: false,
+            ns_create_open: false,
+            ns_name_edit: TextEdit::default(),
             namespaces: Vec::new(),
             nodes: Vec::new(),
             pods: Vec::new(),
             deployments: Vec::new(),
             services: Vec::new(),
+            ingresses: Vec::new(),
+            endpoints: Vec::new(),
+            network_policies: Vec::new(),
+            gateways: Vec::new(),
+            http_routes: Vec::new(),
+            gateway_api: false,
             pvs: Vec::new(),
             pvcs: Vec::new(),
             events: Vec::new(),
             selected_pod: None,
             selected_event: None,
+            selected_ingress: None,
+            selected_network_policy: None,
+            selected_pod_detail: None,
+            pod_detail: None,
+            pod_detail_loading: false,
+            pod_detail_manifest: false,
             log_lines: Vec::new(),
             log_streaming: false,
             log_container: None,
@@ -313,6 +417,8 @@ impl AppState {
             file_dialog: None,
             file_path_edit: TextEdit::default(),
             confirm_dialog: None,
+            toasts: Vec::new(),
+            next_toast_id: 0,
         }
     }
 
@@ -327,11 +433,64 @@ impl AppState {
             Update::Namespaces(namespaces) => {
                 self.available_namespaces = namespaces.iter().map(|n| n.name.clone()).collect();
                 self.namespaces = namespaces;
+                // A deleted namespace must not stay selected: its pods are gone.
+                if let Some(selected) = &self.selected_namespace
+                    && !self.available_namespaces.contains(selected)
+                {
+                    self.selected_namespace = None;
+                }
             }
             Update::Nodes(nodes) => self.nodes = nodes,
-            Update::Pods(pods) => self.pods = pods,
+            Update::Pods(pods) => {
+                self.pods = pods;
+                // A pod that left the list must not keep the panel open.
+                if let Some((ns, name)) = &self.selected_pod_detail
+                    && !self
+                        .pods
+                        .iter()
+                        .any(|p| &p.namespace == ns && &p.name == name)
+                {
+                    self.selected_pod_detail = None;
+                    self.pod_detail = None;
+                    self.pod_detail_loading = false;
+                }
+            }
             Update::Deployments(deployments) => self.deployments = deployments,
             Update::Services(services) => self.services = services,
+            Update::Ingresses(ingresses) => {
+                self.ingresses = ingresses;
+                // A deleted ingress must not keep the detail panel open.
+                if let Some((ns, name)) = &self.selected_ingress
+                    && !self
+                        .ingresses
+                        .iter()
+                        .any(|i| &i.namespace == ns && &i.name == name)
+                {
+                    self.selected_ingress = None;
+                }
+            }
+            Update::Endpoints(endpoints) => self.endpoints = endpoints,
+            Update::NetworkPolicies(policies) => {
+                self.network_policies = policies;
+                // A deleted policy must not keep the detail panel open.
+                if let Some((ns, name)) = &self.selected_network_policy
+                    && !self
+                        .network_policies
+                        .iter()
+                        .any(|p| &p.namespace == ns && &p.name == name)
+                {
+                    self.selected_network_policy = None;
+                }
+            }
+            Update::GatewayApiSupported(supported) => {
+                self.gateway_api = supported;
+                // Leaving a hidden tab selected would render nothing.
+                if !supported && self.active_tab.needs_gateway_api() {
+                    self.active_tab = NavTab::Overview;
+                }
+            }
+            Update::Gateways(gateways) => self.gateways = gateways,
+            Update::HttpRoutes(routes) => self.http_routes = routes,
             Update::Volumes { pvs, pvcs } => {
                 self.pvs = pvs;
                 self.pvcs = pvcs;
@@ -360,6 +519,20 @@ impl AppState {
                     self.log_lines.drain(..excess);
                 }
             }
+            Update::PodDetail(detail) => {
+                self.pod_detail_loading = false;
+                // A response for a pod the user already navigated away from is
+                // stale: the panel must not show the previous pod's data.
+                if self.selected_pod_detail.as_ref()
+                    == Some(&(detail.namespace.clone(), detail.name.clone()))
+                {
+                    self.pod_detail = Some(*detail);
+                }
+            }
+            Update::PodDetailFailed(message) => {
+                self.pod_detail_loading = false;
+                self.error_message = Some(message);
+            }
             Update::LogStreamEnded => self.log_streaming = false,
             Update::ContainerFile(content) => {
                 if let Some(dialog) = &mut self.file_dialog {
@@ -373,6 +546,15 @@ impl AppState {
                     dialog.error = Some(message);
                     dialog.loading = false;
                 }
+            }
+            Update::ActionDone(message) => {
+                self.push_toast(true, message);
+                self.error_message = None;
+            }
+            Update::ActionFailed(message) => {
+                self.push_toast(false, message.clone());
+                self.error_message = Some(message);
+                self.loading = false;
             }
         }
     }
@@ -392,10 +574,92 @@ impl AppState {
         let _ = self.cmd_tx.send(event);
     }
 
+    /// Open the detail panel for a pod and fetch its manifest.
+    pub fn open_pod_detail(&mut self, namespace: &str, name: &str) {
+        self.selected_pod_detail = Some((namespace.to_string(), name.to_string()));
+        self.pod_detail = None;
+        self.pod_detail_loading = true;
+        self.dispatch(UiEvent::LoadPodDetail {
+            namespace: namespace.to_string(),
+            name: name.to_string(),
+        });
+    }
+
+    /// Close the pod detail panel.
+    pub fn close_pod_detail(&mut self) {
+        self.selected_pod_detail = None;
+        self.pod_detail = None;
+        self.pod_detail_loading = false;
+    }
+
+    /// Push a toast with the outcome of an action, keeping only the newest few.
+    pub fn push_toast(&mut self, ok: bool, title: impl Into<String>) {
+        self.prune_toasts();
+        self.next_toast_id += 1;
+        let id = self.next_toast_id;
+        self.toasts.push(ToastItem {
+            id,
+            title: title.into(),
+            detail: None,
+            ok,
+            at: Instant::now(),
+        });
+        if self.toasts.len() > TOAST_LIMIT {
+            let overflow = self.toasts.len() - TOAST_LIMIT;
+            self.toasts.drain(..overflow);
+        }
+    }
+
+    /// Drop toasts that outlived [`TOAST_TTL`].
+    pub fn prune_toasts(&mut self) {
+        let now = Instant::now();
+        self.toasts
+            .retain(|toast| now.duration_since(toast.at) < TOAST_TTL);
+    }
+
+    /// Dismiss a single toast by id.
+    pub fn dismiss_toast(&mut self, id: u64) {
+        self.toasts.retain(|toast| toast.id != id);
+    }
+
     /// Set the namespace filter and close the picker.
+    ///
+    /// The pod detail panel closes with it: it would otherwise keep showing a
+    /// pod from a namespace that is no longer selected.
     pub fn select_namespace(&mut self, namespace: Option<String>) {
+        if self.selected_namespace != namespace {
+            self.close_pod_detail();
+        }
         self.selected_namespace = namespace;
         self.ns_menu_open = false;
+        self.persist_ui_state();
+    }
+
+    /// Open the inline "new namespace" form with a clean buffer.
+    pub fn open_namespace_form(&mut self) {
+        self.ns_name_edit = TextEdit::default();
+        self.ns_create_open = true;
+        self.ns_menu_open = false;
+    }
+
+    /// Close the form and drop whatever was typed.
+    pub fn close_namespace_form(&mut self) {
+        self.ns_create_open = false;
+        self.ns_name_edit = TextEdit::default();
+    }
+
+    /// Create the namespace named in the form.
+    ///
+    /// An empty name is rejected here instead of round-tripping to the API
+    /// server, which would answer with a generic message.
+    pub fn create_namespace(&mut self) {
+        let name = self.ns_name_edit.text.trim().to_string();
+        if name.is_empty() {
+            self.error_message = Some("Namespace name cannot be empty.".into());
+            return;
+        }
+        self.close_namespace_form();
+        self.dispatch(UiEvent::CreateNamespace { name });
     }
 
     /// Flip between the dark and light palettes at runtime.
@@ -404,15 +668,26 @@ impl AppState {
     /// survives a restart. Without one (as in tests) it stays in memory.
     pub fn toggle_theme(&mut self) {
         self.dark = !self.dark;
-        if let Some(path) = &self.theme_state_path {
-            let mode = if self.dark {
-                ThemeMode::Dark
-            } else {
-                ThemeMode::Light
-            };
-            if let Err(error) = crate::config::save_theme_preference_to(path, mode) {
-                tracing::warn!(%error, "failed to save theme preference");
-            }
+        self.persist_ui_state();
+    }
+
+    /// Write the runtime UI preferences next to the config file.
+    ///
+    /// The file holds both the theme and the namespace filter, so it is always
+    /// rewritten as a whole.
+    fn persist_ui_state(&self) {
+        let Some(path) = &self.theme_state_path else {
+            return;
+        };
+        let mode = if self.dark {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        };
+        if let Err(error) =
+            crate::config::save_ui_state_to(path, mode, self.selected_namespace.as_deref())
+        {
+            tracing::warn!(%error, "failed to save UI state");
         }
     }
 
@@ -510,20 +785,243 @@ impl AppState {
         })
     }
 
-    /// Filter deployments by the selected namespace.
+    /// Filter deployments by namespace and search query (name, namespace, image).
     pub fn filtered_deployments(&self) -> impl Iterator<Item = &DeploymentSummary> {
         let ns = self.selected_namespace.as_deref();
-        self.deployments
-            .iter()
-            .filter(move |d| ns.is_none_or(|n| d.namespace == n))
+        let q = self.search_query.to_lowercase();
+        self.deployments.iter().filter(move |d| {
+            let ns_match = ns.is_none_or(|n| d.namespace == n);
+            let q_match = q.is_empty()
+                || d.name.to_lowercase().contains(&q)
+                || d.namespace.to_lowercase().contains(&q)
+                || d.image.to_lowercase().contains(&q);
+            ns_match && q_match
+        })
     }
 
-    /// Filter services by the selected namespace.
+    /// Filter services by namespace and search query (name, namespace, type).
     pub fn filtered_services(&self) -> impl Iterator<Item = &ServiceSummary> {
         let ns = self.selected_namespace.as_deref();
-        self.services
+        let q = self.search_query.to_lowercase();
+        self.services.iter().filter(move |s| {
+            let ns_match = ns.is_none_or(|n| s.namespace == n);
+            let q_match = q.is_empty()
+                || s.name.to_lowercase().contains(&q)
+                || s.namespace.to_lowercase().contains(&q)
+                || s.service_type.to_lowercase().contains(&q);
+            ns_match && q_match
+        })
+    }
+
+    /// Filter ingresses by namespace and search query (name, namespace, hosts,
+    /// class, backend services).
+    pub fn filtered_ingresses(&self) -> impl Iterator<Item = &IngressSummary> {
+        let ns = self.selected_namespace.as_deref();
+        let q = self.search_query.to_lowercase();
+        self.ingresses.iter().filter(move |i| {
+            let ns_match = ns.is_none_or(|n| i.namespace == n);
+            let q_match = q.is_empty()
+                || i.name.to_lowercase().contains(&q)
+                || i.namespace.to_lowercase().contains(&q)
+                || i.hosts.iter().any(|host| host.to_lowercase().contains(&q))
+                || i.class
+                    .as_ref()
+                    .is_some_and(|class| class.to_lowercase().contains(&q))
+                || i.backends().any(|backend| {
+                    backend
+                        .service
+                        .as_ref()
+                        .is_some_and(|service| service.to_lowercase().contains(&q))
+                });
+            ns_match && q_match
+        })
+    }
+
+    /// Filter endpoints by namespace and search query (service name).
+    pub fn filtered_endpoints(&self) -> impl Iterator<Item = &EndpointSummary> {
+        let ns = self.selected_namespace.as_deref();
+        let q = self.search_query.to_lowercase();
+        self.endpoints.iter().filter(move |e| {
+            let ns_match = ns.is_none_or(|n| e.namespace == n);
+            let q_match = q.is_empty()
+                || e.service.to_lowercase().contains(&q)
+                || e.namespace.to_lowercase().contains(&q);
+            ns_match && q_match
+        })
+    }
+
+    /// Filter NetworkPolicies by namespace and search query.
+    pub fn filtered_network_policies(&self) -> impl Iterator<Item = &NetworkPolicySummary> {
+        let ns = self.selected_namespace.as_deref();
+        let q = self.search_query.to_lowercase();
+        self.network_policies.iter().filter(move |p| {
+            let ns_match = ns.is_none_or(|n| p.namespace == n);
+            let q_match = q.is_empty()
+                || p.name.to_lowercase().contains(&q)
+                || p.namespace.to_lowercase().contains(&q)
+                || p.pod_selector.describe().to_lowercase().contains(&q)
+                || p.policy_types
+                    .iter()
+                    .any(|policy_type| policy_type.to_lowercase().contains(&q));
+            ns_match && q_match
+        })
+    }
+
+    /// Filter Gateway API gateways by namespace and search query.
+    pub fn filtered_gateways(&self) -> impl Iterator<Item = &GatewaySummary> {
+        let ns = self.selected_namespace.as_deref();
+        let q = self.search_query.to_lowercase();
+        self.gateways.iter().filter(move |g| {
+            let ns_match = ns.is_none_or(|n| g.namespace == n);
+            let q_match = q.is_empty()
+                || g.name.to_lowercase().contains(&q)
+                || g.namespace.to_lowercase().contains(&q)
+                || g.class
+                    .as_ref()
+                    .is_some_and(|class| class.to_lowercase().contains(&q))
+                || g.listeners
+                    .iter()
+                    .any(|listener| listener.to_lowercase().contains(&q));
+            ns_match && q_match
+        })
+    }
+
+    /// Filter HTTPRoutes by namespace and search query.
+    pub fn filtered_http_routes(&self) -> impl Iterator<Item = &HttpRouteSummary> {
+        let ns = self.selected_namespace.as_deref();
+        let q = self.search_query.to_lowercase();
+        self.http_routes.iter().filter(move |r| {
+            let ns_match = ns.is_none_or(|n| r.namespace == n);
+            let q_match = q.is_empty()
+                || r.name.to_lowercase().contains(&q)
+                || r.namespace.to_lowercase().contains(&q)
+                || r.hostnames
+                    .iter()
+                    .any(|host| host.to_lowercase().contains(&q))
+                || r.parents
+                    .iter()
+                    .any(|parent| parent.to_lowercase().contains(&q))
+                || r.backends
+                    .iter()
+                    .any(|backend| backend.to_lowercase().contains(&q));
+            ns_match && q_match
+        })
+    }
+
+    /// The NetworkPolicy open in the detail panel.
+    pub fn selected_network_policy_summary(&self) -> Option<&NetworkPolicySummary> {
+        let (ns, name) = self.selected_network_policy.as_ref()?;
+        self.network_policies
             .iter()
-            .filter(move |s| ns.is_none_or(|n| s.namespace == n))
+            .find(|p| &p.namespace == ns && &p.name == name)
+    }
+
+    /// Pods a policy applies to (same namespace, labels accepted by its selector).
+    pub fn pods_selected_by_policy<'a>(
+        &'a self,
+        policy: &'a NetworkPolicySummary,
+    ) -> impl Iterator<Item = &'a PodSummary> + 'a {
+        self.pods
+            .iter()
+            .filter(move |pod| policy.selects(&pod.namespace, &pod.labels))
+    }
+
+    /// How many HTTPRoutes send traffic to a gateway, as `namespace/name`.
+    pub fn route_count_for_gateway(&self, namespace: &str, name: &str) -> usize {
+        let parent = format!("{namespace}/{name}");
+        self.http_routes
+            .iter()
+            .filter(|route| route.parents.contains(&parent))
+            .count()
+    }
+
+    /// Jump to the Services tab with the search box already set on `name`.
+    ///
+    /// Used by the Ingress detail: a backend is a Service, and the fastest way
+    /// to inspect it is to land on its row.
+    pub fn show_service(&mut self, name: &str) {
+        self.selected_namespace = None;
+        self.search_query = name.to_string();
+        self.search_edit = TextEdit::new(name);
+        self.active_tab = NavTab::Services;
+    }
+
+    /// Jump to the Ingresses tab filtered on the Service that backs them.
+    pub fn show_ingresses_for_service(&mut self, name: &str) {
+        self.selected_namespace = None;
+        self.search_query = name.to_string();
+        self.search_edit = TextEdit::new(name);
+        self.active_tab = NavTab::Ingresses;
+    }
+
+    /// Ingress shown in the detail panel.
+    pub fn selected_ingress_summary(&self) -> Option<&IngressSummary> {
+        let (ns, name) = self.selected_ingress.as_ref()?;
+        self.ingresses
+            .iter()
+            .find(|i| &i.namespace == ns && &i.name == name)
+    }
+
+    /// How many Ingresses route to this Service.
+    ///
+    /// This is the link that explains where public traffic comes from.
+    pub fn ingress_count_for_service(&self, namespace: &str, name: &str) -> usize {
+        self.ingresses
+            .iter()
+            .filter(|ingress| ingress.namespace == namespace)
+            .filter(|ingress| {
+                ingress
+                    .backends()
+                    .any(|backend| backend.service.as_deref() == Some(name))
+            })
+            .count()
+    }
+
+    /// Endpoints behind a Service, if the endpoint list has caught up.
+    pub fn endpoints_for_service(&self, namespace: &str, name: &str) -> Option<&EndpointSummary> {
+        self.endpoints
+            .iter()
+            .find(|e| e.namespace == namespace && e.service == name)
+    }
+
+    /// Whether an Ingress backend resolves to a Service and a port it exposes.
+    ///
+    /// The two usual causes of a 503 are a renamed Service and a port the
+    /// Service does not publish; both show up here.
+    pub fn backend_is_dangling(&self, namespace: &str, backend: &IngressBackend) -> bool {
+        let Some(service_name) = backend.service.as_deref() else {
+            return false;
+        };
+        let Some(service) = self
+            .services
+            .iter()
+            .find(|s| s.namespace == namespace && s.name == service_name)
+        else {
+            return true;
+        };
+        if backend.port.is_empty() {
+            return false;
+        }
+        !service.ports.iter().any(|port| match &port.name {
+            Some(name) if !name.is_empty() => name == &backend.port,
+            _ => port.port.to_string() == backend.port,
+        })
+    }
+
+    /// Filter nodes by search query (name, roles, version, OS, IP).
+    ///
+    /// Nodes are cluster-scoped, so the namespace filter does not apply.
+    pub fn filtered_nodes(&self) -> impl Iterator<Item = &NodeSummary> {
+        let q = self.search_query.to_lowercase();
+        self.nodes.iter().filter(move |n| {
+            q.is_empty()
+                || n.name.to_lowercase().contains(&q)
+                || n.roles.iter().any(|role| role.to_lowercase().contains(&q))
+                || n.version.to_lowercase().contains(&q)
+                || n.os.to_lowercase().contains(&q)
+                || n.arch.to_lowercase().contains(&q)
+                || n.internal_ip.as_ref().is_some_and(|ip| ip.contains(&q))
+        })
     }
 
     /// Filter persistent volume claims by the selected namespace.
@@ -575,7 +1073,53 @@ impl AppState {
 mod tests {
     use super::*;
     use crate::config::AppConfig;
+    use crate::kube_client::networkpolicies::{LabelSelectorSummary, NetworkPolicyRuleSummary};
     use crate::kube_client::pods::PodPhase;
+
+    fn pod_detail(name: &str) -> PodDetail {
+        PodDetail {
+            namespace: "prod".to_string(),
+            name: name.to_string(),
+            uid: "uid-1".to_string(),
+            phase: PodPhase::Running,
+            age_secs: 10,
+            node: None,
+            pod_ip: None,
+            host_ip: None,
+            qos_class: None,
+            service_account: None,
+            priority_class: None,
+            start_time: None,
+            owner: None,
+            conditions: Vec::new(),
+            containers: Vec::new(),
+            init_containers: Vec::new(),
+            volumes: Vec::new(),
+            labels: Default::default(),
+            annotations: Default::default(),
+            yaml: "kind: Pod".to_string(),
+        }
+    }
+
+    #[test]
+    fn pod_detail_ignores_a_response_for_another_pod() {
+        let mut state = test_state();
+        // Nothing selected yet: a late response must not open the panel.
+        state.apply(Update::PodDetail(Box::new(pod_detail("web-0"))));
+        assert!(state.pod_detail.is_none());
+
+        state.open_pod_detail("prod", "web-0");
+        state.apply(Update::PodDetail(Box::new(pod_detail("web-0"))));
+        assert_eq!(
+            state.pod_detail.as_ref().map(|d| d.name.as_str()),
+            Some("web-0")
+        );
+
+        // A pod that leaves the list closes the panel with it.
+        state.apply(Update::Pods(Vec::new()));
+        assert!(state.selected_pod_detail.is_none());
+        assert!(state.pod_detail.is_none());
+    }
 
     fn test_state() -> AppState {
         test_state_with_commands().0
@@ -709,6 +1253,24 @@ mod tests {
             crate::config::load_theme_preference_from(&path),
             Some(ThemeMode::Light)
         );
+    }
+
+    #[test]
+    fn selecting_a_namespace_persists_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ui-state.toml");
+        let mut state = test_state();
+        state.theme_state_path = Some(path.clone());
+
+        state.select_namespace(Some("staging".to_string()));
+        assert_eq!(
+            crate::config::load_namespace_preference_from(&path),
+            Some("staging".to_string())
+        );
+
+        // Clearing the filter must be stored too, not just leave the old value.
+        state.select_namespace(None);
+        assert_eq!(crate::config::load_namespace_preference_from(&path), None);
     }
 
     #[test]
@@ -996,5 +1558,299 @@ mod tests {
 
         state.toggle_previous_logs();
         assert!(!state.log_previous);
+    }
+
+    #[test]
+    fn create_namespace_dispatches_and_closes_the_form() {
+        let (mut state, mut commands) = test_state_with_commands();
+        state.open_namespace_form();
+        state.ns_name_edit = TextEdit::new("  staging  ");
+
+        state.create_namespace();
+
+        assert!(!state.ns_create_open);
+        assert!(state.ns_name_edit.text.is_empty());
+        match commands.try_recv() {
+            Ok(UiEvent::CreateNamespace { name }) => assert_eq!(name, "staging"),
+            other => panic!("expected CreateNamespace, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn create_namespace_rejects_an_empty_name() {
+        let (mut state, _commands) = test_state_with_commands();
+        state.open_namespace_form();
+        state.ns_name_edit = TextEdit::new("   ");
+
+        state.create_namespace();
+
+        assert!(state.ns_create_open);
+        assert_eq!(
+            state.error_message.as_deref(),
+            Some("Namespace name cannot be empty.")
+        );
+    }
+
+    #[test]
+    fn action_results_push_toasts_and_keep_the_newest() {
+        let mut state = test_state();
+
+        state.apply(Update::ActionDone("created namespace staging".into()));
+        assert_eq!(state.toasts.len(), 1);
+        assert!(state.toasts[0].ok);
+        assert!(state.error_message.is_none());
+
+        state.apply(Update::ActionFailed("namespace is terminating".into()));
+        assert_eq!(state.toasts.len(), 2);
+        assert!(!state.toasts[1].ok);
+        assert_eq!(
+            state.error_message.as_deref(),
+            Some("namespace is terminating")
+        );
+
+        // Only the newest few survive a burst of actions.
+        for _ in 0..10 {
+            state.push_toast(true, "applied");
+        }
+        assert_eq!(state.toasts.len(), 4);
+    }
+
+    #[test]
+    fn deleting_the_selected_namespace_clears_the_filter() {
+        let (mut state, _commands) = test_state_with_commands();
+        state.selected_namespace = Some("staging".to_string());
+
+        state.apply(Update::Namespaces(vec![NamespaceSummary {
+            name: "default".to_string(),
+            status: "Active".to_string(),
+            age_secs: 1,
+        }]));
+
+        assert_eq!(state.selected_namespace, None);
+    }
+
+    fn service(name: &str, namespace: &str, port: i32) -> ServiceSummary {
+        ServiceSummary {
+            name: name.to_string(),
+            namespace: namespace.to_string(),
+            service_type: "ClusterIP".to_string(),
+            cluster_ip: Some("10.0.0.1".to_string()),
+            external_ip: None,
+            ports: vec![crate::kube_client::services::ServicePort {
+                name: None,
+                port,
+                target_port: None,
+                node_port: None,
+                protocol: "TCP".to_string(),
+            }],
+            selector: Default::default(),
+            age_secs: 10,
+        }
+    }
+
+    fn ingress(name: &str, namespace: &str, service_name: &str, port: &str) -> IngressSummary {
+        let backend = IngressBackend {
+            service: Some(service_name.to_string()),
+            port: port.to_string(),
+        };
+        IngressSummary {
+            name: name.to_string(),
+            namespace: namespace.to_string(),
+            class: Some("nginx".to_string()),
+            hosts: vec!["app.example.com".to_string()],
+            rules: vec![crate::kube_client::networking::IngressRuleSummary {
+                host: "app.example.com".to_string(),
+                path: "/".to_string(),
+                path_type: "Prefix".to_string(),
+                backend: backend.clone(),
+            }],
+            default_backend: None,
+            tls_hosts: Vec::new(),
+            address: None,
+            age_secs: 10,
+            annotations: Default::default(),
+        }
+    }
+
+    #[test]
+    fn a_backend_is_dangling_when_the_service_or_port_is_missing() {
+        let mut state = test_state();
+        state.services = vec![service("api", "prod", 80)];
+
+        assert!(!state.backend_is_dangling(
+            "prod",
+            &IngressBackend {
+                service: Some("api".to_string()),
+                port: "80".to_string(),
+            }
+        ));
+        // Same Service, a port it does not publish.
+        assert!(state.backend_is_dangling(
+            "prod",
+            &IngressBackend {
+                service: Some("api".to_string()),
+                port: "8080".to_string(),
+            }
+        ));
+        // Renamed or deleted Service.
+        assert!(state.backend_is_dangling(
+            "prod",
+            &IngressBackend {
+                service: Some("gone".to_string()),
+                port: "80".to_string(),
+            }
+        ));
+        // A Service in another namespace does not count.
+        assert!(state.backend_is_dangling(
+            "staging",
+            &IngressBackend {
+                service: Some("api".to_string()),
+                port: "80".to_string(),
+            }
+        ));
+    }
+
+    #[test]
+    fn ingresses_are_counted_per_service_and_searchable() {
+        let mut state = test_state();
+        state.services = vec![service("api", "prod", 80)];
+        state.ingresses = vec![
+            ingress("public", "prod", "api", "80"),
+            ingress("internal", "prod", "web", "80"),
+        ];
+
+        assert_eq!(state.ingress_count_for_service("prod", "api"), 1);
+        assert_eq!(state.ingress_count_for_service("prod", "web"), 1);
+        assert_eq!(state.ingress_count_for_service("prod", "absent"), 0);
+
+        // Search reaches hosts and backend Service names.
+        state.search_query = "app.example.com".to_string();
+        assert_eq!(state.filtered_ingresses().count(), 2);
+        state.search_query = "public".to_string();
+        assert_eq!(state.filtered_ingresses().count(), 1);
+        state.search_query = "web".to_string();
+        assert_eq!(state.filtered_ingresses().count(), 1);
+    }
+
+    #[test]
+    fn endpoints_are_filtered_by_namespace_and_query() {
+        let mut state = test_state();
+        state.endpoints = vec![
+            EndpointSummary {
+                service: "api".to_string(),
+                namespace: "prod".to_string(),
+                ready: 2,
+                not_ready: 0,
+                ports: vec!["http:8080".to_string()],
+                age_secs: 10,
+            },
+            EndpointSummary {
+                service: "web".to_string(),
+                namespace: "staging".to_string(),
+                ready: 0,
+                not_ready: 1,
+                ports: Vec::new(),
+                age_secs: 10,
+            },
+        ];
+
+        assert_eq!(state.filtered_endpoints().count(), 2);
+        state.selected_namespace = Some("prod".to_string());
+        assert_eq!(state.filtered_endpoints().count(), 1);
+        state.selected_namespace = None;
+        state.search_query = "web".to_string();
+        assert_eq!(state.filtered_endpoints().count(), 1);
+        assert_eq!(
+            state.endpoints_for_service("staging", "web"),
+            Some(&state.endpoints[1])
+        );
+        assert!(state.endpoints_for_service("prod", "web").is_none());
+    }
+
+    #[test]
+    fn network_policies_select_matching_pods() {
+        let mut state = test_state();
+        let mut web = pod("web-0", "prod");
+        web.labels = [("app".to_string(), "web".to_string())].into();
+        let db = pod("db-0", "prod");
+        let mut elsewhere = pod("web-1", "staging");
+        elsewhere.labels = web.labels.clone();
+        state.pods = vec![web, db, elsewhere];
+
+        state.network_policies = vec![NetworkPolicySummary {
+            name: "allow-web".to_string(),
+            namespace: "prod".to_string(),
+            pod_selector: LabelSelectorSummary {
+                match_labels: [("app".to_string(), "web".to_string())].into(),
+                expressions: Vec::new(),
+            },
+            policy_types: vec!["Ingress".to_string(), "Egress".to_string()],
+            ingress: vec![NetworkPolicyRuleSummary {
+                peers: Vec::new(),
+                ports: vec!["TCP/80".to_string()],
+            }],
+            egress: Vec::new(),
+            age_secs: 5,
+        }];
+
+        // The selector is scoped to the policy's namespace.
+        let policy = &state.network_policies[0];
+        let selected: Vec<&str> = state
+            .pods_selected_by_policy(policy)
+            .map(|pod| pod.name.as_str())
+            .collect();
+        assert_eq!(selected, vec!["web-0"]);
+
+        state.selected_network_policy = Some(("prod".to_string(), "allow-web".to_string()));
+        assert_eq!(
+            state
+                .selected_network_policy_summary()
+                .map(|p| p.name.as_str()),
+            Some("allow-web")
+        );
+
+        // Search reaches the selector text and the policy directions.
+        state.search_query = "app=web".to_string();
+        assert_eq!(state.filtered_network_policies().count(), 1);
+        state.search_query = "egress".to_string();
+        assert_eq!(state.filtered_network_policies().count(), 1);
+        state.selected_namespace = Some("staging".to_string());
+        assert_eq!(state.filtered_network_policies().count(), 0);
+    }
+
+    #[test]
+    fn gateway_tabs_follow_the_api_and_routes_link_to_gateways() {
+        let mut state = test_state();
+        state.gateways = vec![GatewaySummary {
+            name: "public".to_string(),
+            namespace: "prod".to_string(),
+            class: Some("cilium".to_string()),
+            listeners: vec!["HTTP:80".to_string()],
+            addresses: vec!["203.0.113.10".to_string()],
+            age_secs: 10,
+        }];
+        state.http_routes = vec![HttpRouteSummary {
+            name: "shop".to_string(),
+            namespace: "prod".to_string(),
+            hostnames: vec!["shop.example.com".to_string()],
+            parents: vec!["prod/public".to_string()],
+            backends: vec!["web:80".to_string()],
+            rule_count: 1,
+            age_secs: 10,
+        }];
+
+        assert_eq!(state.route_count_for_gateway("prod", "public"), 1);
+        assert_eq!(state.route_count_for_gateway("prod", "internal"), 0);
+
+        state.search_query = "example.com".to_string();
+        assert_eq!(state.filtered_http_routes().count(), 1);
+        state.search_query = "cili".to_string();
+        assert_eq!(state.filtered_gateways().count(), 1);
+
+        // A cluster without the CRDs hides the tabs; an open one falls back.
+        state.active_tab = NavTab::Gateways;
+        state.apply(Update::GatewayApiSupported(false));
+        assert!(!state.gateway_api);
+        assert_eq!(state.active_tab, NavTab::Overview);
     }
 }

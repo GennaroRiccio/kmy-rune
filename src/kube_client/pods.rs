@@ -82,6 +82,67 @@ pub enum ContainerState {
     Unknown,
 }
 
+/// Full detail for a single pod, shown in the Pods detail panel.
+///
+/// `yaml` is the object as the API server returned it, minus the fields
+/// `kubectl get -o yaml` also hides (`managedFields` and the last-applied
+/// annotation), which would otherwise bury the interesting parts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PodDetail {
+    pub namespace: String,
+    pub name: String,
+    pub uid: String,
+    pub phase: PodPhase,
+    pub age_secs: i64,
+    pub node: Option<String>,
+    pub pod_ip: Option<String>,
+    pub host_ip: Option<String>,
+    pub qos_class: Option<String>,
+    pub service_account: Option<String>,
+    pub priority_class: Option<String>,
+    pub start_time: Option<String>,
+    /// Controlling object, as `Kind/name` (usually a ReplicaSet).
+    pub owner: Option<String>,
+    pub conditions: Vec<PodConditionSummary>,
+    pub containers: Vec<PodContainerDetail>,
+    pub init_containers: Vec<PodContainerDetail>,
+    /// Volumes, as `name (kind)`.
+    pub volumes: Vec<String>,
+    pub labels: std::collections::BTreeMap<String, String>,
+    pub annotations: std::collections::BTreeMap<String, String>,
+    pub yaml: String,
+}
+
+/// One entry of `status.conditions`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PodConditionSummary {
+    pub condition_type: String,
+    pub status: String,
+    pub reason: Option<String>,
+    pub message: Option<String>,
+}
+
+/// A container as `kubectl describe pod` presents it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PodContainerDetail {
+    pub name: String,
+    pub image: String,
+    pub ready: bool,
+    pub restarts: i32,
+    /// `Running`, `Waiting: CrashLoopBackOff`, `Completed (exit 0)`, …
+    pub state: String,
+    /// `name 8080/TCP` entries.
+    pub ports: Vec<String>,
+    /// `cpu 100m, memory 128Mi`.
+    pub requests: Option<String>,
+    pub limits: Option<String>,
+    /// `data → /data (ro)` entries.
+    pub mounts: Vec<String>,
+    pub env_count: usize,
+    /// Command and args joined, when the image does not use its default.
+    pub command: Option<String>,
+}
+
 impl KubeClient {
     /// List pods, optionally filtered by namespace and label selector.
     #[instrument(skip(self))]
@@ -125,6 +186,14 @@ impl KubeClient {
         let api: Api<Pod> = Api::namespaced(self.client().clone(), namespace);
         let pod = api.get(name).await.map_err(Error::from)?;
         Ok(pod_to_summary(pod))
+    }
+
+    /// Fetch everything the pod detail panel shows, manifest included.
+    #[instrument(skip(self))]
+    pub async fn get_pod_detail(&self, namespace: &str, name: &str) -> Result<PodDetail> {
+        let api: Api<Pod> = Api::namespaced(self.client().clone(), namespace);
+        let pod = api.get(name).await.map_err(Error::from)?;
+        Ok(pod_to_detail(pod))
     }
 }
 
@@ -285,4 +354,360 @@ fn summarize_containers(
         .collect();
 
     (summaries, total_restarts, ready_count)
+}
+
+/// Build the detail panel payload from a pod object.
+fn pod_to_detail(mut pod: Pod) -> PodDetail {
+    let name = pod.name_any();
+    let namespace = pod.namespace().unwrap_or_default();
+    let uid = pod.metadata.uid.clone().unwrap_or_default();
+    let labels = pod.labels().clone();
+
+    // kubectl hides both of these too: managedFields is bookkeeping noise and
+    // the last-applied copy duplicates the whole manifest inside an annotation.
+    let mut annotations = pod.annotations().clone();
+    annotations.remove("kubectl.kubernetes.io/last-applied-configuration");
+    pod.metadata.managed_fields = None;
+    pod.metadata.annotations = (!annotations.is_empty()).then(|| annotations.clone());
+
+    let yaml = serde_yaml::to_string(&pod)
+        .unwrap_or_else(|error| format!("# manifest unavailable: {error}"));
+
+    let spec = pod.spec.as_ref();
+    let status = pod.status.as_ref();
+
+    let statuses = status
+        .and_then(|s| s.container_statuses.as_ref())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let init_statuses = status
+        .and_then(|s| s.init_container_statuses.as_ref())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let containers = spec
+        .map(|s| {
+            s.containers
+                .iter()
+                .map(|c| container_detail(c, statuses.iter().find(|st| st.name == c.name)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let init_containers = spec
+        .and_then(|s| s.init_containers.as_ref())
+        .map(|specs| {
+            specs
+                .iter()
+                .map(|c| container_detail(c, init_statuses.iter().find(|st| st.name == c.name)))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let conditions = status
+        .and_then(|s| s.conditions.as_ref())
+        .map(|conditions| {
+            conditions
+                .iter()
+                .map(|c| PodConditionSummary {
+                    condition_type: c.type_.clone(),
+                    status: c.status.clone(),
+                    reason: c.reason.clone(),
+                    message: c.message.clone(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let volumes = spec
+        .and_then(|s| s.volumes.as_ref())
+        .map(|volumes| {
+            volumes
+                .iter()
+                .map(|v| format!("{} ({})", v.name, volume_kind(v)))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    PodDetail {
+        namespace,
+        name,
+        uid,
+        phase: phase_of(&pod),
+        age_secs: super::age_secs(&pod),
+        node: spec.and_then(|s| s.node_name.clone()),
+        pod_ip: status.and_then(|s| s.pod_ip.clone()),
+        host_ip: status.and_then(|s| s.host_ip.clone()),
+        qos_class: status.and_then(|s| s.qos_class.clone()),
+        service_account: spec.and_then(|s| s.service_account_name.clone()),
+        priority_class: spec.and_then(|s| s.priority_class_name.clone()),
+        start_time: status
+            .and_then(|s| s.start_time.as_ref())
+            // k8s 0.29 carries a jiff timestamp; RFC 3339 reads fine here.
+            .map(|time| time.0.to_string()),
+        owner: pod
+            .metadata
+            .owner_references
+            .as_ref()
+            .and_then(|owners| owners.first())
+            .map(|owner| format!("{}/{}", owner.kind, owner.name)),
+        conditions,
+        containers,
+        init_containers,
+        volumes,
+        labels,
+        annotations,
+        yaml,
+    }
+}
+
+/// Phase with the same precedence the pod table uses.
+fn phase_of(pod: &Pod) -> PodPhase {
+    if pod.metadata.deletion_timestamp.is_some() {
+        return PodPhase::Terminating;
+    }
+    let status = pod.status.as_ref();
+    let waiting = status
+        .and_then(|s| s.container_statuses.as_ref())
+        .and_then(|statuses| {
+            statuses.iter().find_map(|status| {
+                status
+                    .state
+                    .as_ref()
+                    .and_then(|state| state.waiting.as_ref())
+                    .and_then(|waiting| waiting.reason.clone())
+            })
+        });
+
+    match waiting.as_deref() {
+        Some("CrashLoopBackOff") => PodPhase::CrashLoopBackOff,
+        Some("ImagePullBackOff") | Some("ErrImagePull") => PodPhase::ImagePullBackOff,
+        _ => match status.and_then(|s| s.phase.as_deref()).unwrap_or("Unknown") {
+            "Pending" => PodPhase::Pending,
+            "Running" => PodPhase::Running,
+            "Succeeded" => PodPhase::Succeeded,
+            "Failed" => PodPhase::Failed,
+            other => PodPhase::Other(other.to_string()),
+        },
+    }
+}
+
+fn container_detail(
+    container: &k8s_openapi::api::core::v1::Container,
+    status: Option<&k8s_openapi::api::core::v1::ContainerStatus>,
+) -> PodContainerDetail {
+    let state = match status.and_then(|s| s.state.as_ref()) {
+        Some(state) => {
+            if state.running.is_some() {
+                "Running".to_string()
+            } else if let Some(waiting) = &state.waiting {
+                match (&waiting.reason, &waiting.message) {
+                    (Some(reason), _) => format!("Waiting: {reason}"),
+                    (None, Some(message)) => format!("Waiting: {message}"),
+                    _ => "Waiting".to_string(),
+                }
+            } else if let Some(terminated) = &state.terminated {
+                let reason = terminated.reason.clone().unwrap_or_default();
+                if reason.is_empty() {
+                    format!("Terminated (exit {})", terminated.exit_code)
+                } else {
+                    format!("{reason} (exit {})", terminated.exit_code)
+                }
+            } else {
+                "Unknown".to_string()
+            }
+        }
+        None => "Not started".to_string(),
+    };
+
+    let ports = container
+        .ports
+        .as_ref()
+        .map(|ports| {
+            ports
+                .iter()
+                .map(|port| {
+                    let protocol = port.protocol.clone().unwrap_or_else(|| "TCP".to_string());
+                    match &port.name {
+                        Some(name) => format!("{name} {}/{protocol}", port.container_port),
+                        None => format!("{}/{protocol}", port.container_port),
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let resources = container.resources.as_ref();
+    let requests = resource_list(resources.and_then(|r| r.requests.as_ref()));
+    let limits = resource_list(resources.and_then(|r| r.limits.as_ref()));
+
+    let mounts = container
+        .volume_mounts
+        .as_ref()
+        .map(|mounts| {
+            mounts
+                .iter()
+                .map(|mount| {
+                    let read_only = if mount.read_only.unwrap_or(false) {
+                        " (ro)"
+                    } else {
+                        ""
+                    };
+                    format!("{} → {}{read_only}", mount.name, mount.mount_path)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut command = container.command.clone().unwrap_or_default();
+    command.extend(container.args.clone().unwrap_or_default());
+
+    PodContainerDetail {
+        name: container.name.clone(),
+        image: container.image.clone().unwrap_or_default(),
+        ready: status.map(|s| s.ready).unwrap_or(false),
+        restarts: status.map(|s| s.restart_count).unwrap_or(0),
+        state,
+        ports,
+        requests,
+        limits,
+        mounts,
+        env_count: container.env.as_ref().map_or(0, Vec::len),
+        command: (!command.is_empty()).then(|| command.join(" ")),
+    }
+}
+
+fn resource_list(
+    resources: Option<
+        &std::collections::BTreeMap<
+            String,
+            k8s_openapi::apimachinery::pkg::api::resource::Quantity,
+        >,
+    >,
+) -> Option<String> {
+    let resources = resources?;
+    if resources.is_empty() {
+        return None;
+    }
+    Some(
+        resources
+            .iter()
+            .map(|(resource, quantity)| format!("{resource} {}", quantity.0))
+            .collect::<Vec<_>>()
+            .join(", "),
+    )
+}
+
+/// Human name for the source behind a volume.
+fn volume_kind(volume: &k8s_openapi::api::core::v1::Volume) -> &'static str {
+    if volume.config_map.is_some() {
+        "ConfigMap"
+    } else if volume.secret.is_some() {
+        "Secret"
+    } else if volume.empty_dir.is_some() {
+        "EmptyDir"
+    } else if volume.persistent_volume_claim.is_some() {
+        "PersistentVolumeClaim"
+    } else if volume.host_path.is_some() {
+        "HostPath"
+    } else if volume.projected.is_some() {
+        "Projected"
+    } else if volume.downward_api.is_some() {
+        "DownwardAPI"
+    } else if volume.nfs.is_some() {
+        "NFS"
+    } else if volume.csi.is_some() {
+        "CSI"
+    } else if volume.ephemeral.is_some() {
+        "Ephemeral"
+    } else {
+        "volume"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pod_json() -> serde_json::Value {
+        serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": "web-7c9f-abcde",
+                "namespace": "prod",
+                "uid": "uid-1",
+                "creationTimestamp": "2026-01-01T00:00:00Z",
+                "managedFields": [{ "manager": "kubelet" }],
+                "annotations": {
+                    "kubectl.kubernetes.io/last-applied-configuration": "{\"kind\":\"Pod\"}",
+                    "team": "shop"
+                },
+                "labels": { "app": "web" },
+                "ownerReferences": [{
+                    "apiVersion": "apps/v1",
+                    "kind": "ReplicaSet",
+                    "name": "web-7c9f",
+                    "uid": "rs-1"
+                }]
+            },
+            "spec": {
+                "nodeName": "node-1",
+                "serviceAccountName": "default",
+                "containers": [{
+                    "name": "web",
+                    "image": "nginx:1.27",
+                    "ports": [{ "name": "http", "containerPort": 8080, "protocol": "TCP" }],
+                    "resources": {
+                        "requests": { "cpu": "100m", "memory": "128Mi" },
+                        "limits": { "memory": "256Mi" }
+                    },
+                    "volumeMounts": [{ "name": "data", "mountPath": "/data" }]
+                }],
+                "volumes": [{ "name": "data", "emptyDir": {} }]
+            },
+            "status": {
+                "phase": "Running",
+                "podIP": "10.0.0.7",
+                "hostIP": "192.168.1.10",
+                "qosClass": "Burstable",
+                "startTime": "2026-01-01T00:00:05Z",
+                "conditions": [{ "type": "Ready", "status": "True" }],
+                "containerStatuses": [{
+                    "name": "web",
+                    "image": "nginx:1.27",
+                    "imageID": "",
+                    "ready": true,
+                    "restartCount": 2,
+                    "state": { "running": { "startedAt": "2026-01-01T00:00:06Z" } }
+                }]
+            }
+        })
+    }
+
+    #[test]
+    fn pod_detail_describes_the_pod_and_hides_bookkeeping() {
+        let pod: Pod = serde_json::from_value(pod_json()).unwrap();
+        let detail = pod_to_detail(pod);
+
+        assert_eq!(detail.owner.as_deref(), Some("ReplicaSet/web-7c9f"));
+        assert_eq!(detail.qos_class.as_deref(), Some("Burstable"));
+        assert_eq!(detail.phase, PodPhase::Running);
+        assert_eq!(detail.volumes, vec!["data (EmptyDir)"]);
+
+        let container = &detail.containers[0];
+        assert_eq!(container.ports, vec!["http 8080/TCP"]);
+        assert_eq!(container.restarts, 2);
+        assert_eq!(
+            container.requests.as_deref(),
+            Some("cpu 100m, memory 128Mi")
+        );
+        assert_eq!(container.limits.as_deref(), Some("memory 256Mi"));
+        assert_eq!(container.mounts, vec!["data → /data"]);
+
+        assert!(detail.yaml.contains("kind: Pod"));
+        assert!(detail.yaml.contains("team: shop"));
+        // kubectl hides these too.
+        assert!(!detail.yaml.contains("managedFields"));
+        assert!(!detail.yaml.contains("last-applied-configuration"));
+    }
 }

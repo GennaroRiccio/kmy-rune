@@ -21,12 +21,23 @@ pub fn view(s: &AppState, t: &tok::Theme) -> El {
         .as_deref()
         .or_else(|| containers.first().map(|c| c.name.as_str()));
 
+    let mut subject_text = text(subject.clone())
+        .font(type_::LABEL)
+        .color(t.text_secondary);
+    if s.selected_pod.is_some() {
+        // The other end of the shared element: the pod name arrives here from
+        // its row in the Pods table.
+        subject_text = subject_text
+            .matched(format!("pod-{subject}"))
+            .matched_motion(tok::motion::GLIDE);
+    }
+
     let mut header = row()
         .w_full()
         .items_center()
         .gap(tok::space::S3)
         .child(text("Logs").font(type_::TITLE).color(t.text))
-        .child(text(subject).font(type_::LABEL).color(t.text_secondary));
+        .child(subject_text);
 
     if !containers.is_empty() || !init_containers.is_empty() {
         let mut picker = row().items_center().gap(tok::space::S2).child(

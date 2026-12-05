@@ -4,7 +4,7 @@ use rune::tok::{self, type_};
 use rune::{El, TextStyle, col, el, row, text, text_input};
 
 use crate::ui::components::{age, button, cell, cell_muted, empty, pill, table_header};
-use crate::ui::state::{AppState, DeployDialogState, UiEvent};
+use crate::ui::state::{AppState, ConfirmAction, ConfirmDialogState, DeployDialogState, UiEvent};
 use crate::ui::theme;
 use crate::ui::views::table_body;
 
@@ -25,6 +25,8 @@ pub fn view(s: &AppState, t: &tok::Theme) -> El {
 
             let restart_namespace = namespace.clone();
             let restart_name = name.clone();
+            let delete_namespace = namespace.clone();
+            let delete_name = name.clone();
             let up_namespace = namespace.clone();
             let up_name = name.clone();
             let down_namespace = namespace.clone();
@@ -38,6 +40,7 @@ pub fn view(s: &AppState, t: &tok::Theme) -> El {
                 .py(6.0)
                 .items_center()
                 .hover_fill(t.hover)
+                .key(format!("{}/{}", deployment.namespace, deployment.name))
                 .child(cell(&deployment.name, 250.0, t))
                 .child(cell_muted(&deployment.namespace, 140.0, t))
                 .child(el().w(90.0).child(pill(
@@ -74,6 +77,22 @@ pub fn view(s: &AppState, t: &tok::Theme) -> El {
                                 namespace: restart_namespace.clone(),
                                 name: restart_name.clone(),
                             });
+                        }))
+                        .child(button("Delete", t).on_press(move |st: &mut AppState| {
+                            let confirm_dialog = ConfirmDialogState {
+                                title: "Delete deployment".to_string(),
+                                message: format!(
+                                    "Delete deployment \"{}\" in namespace \"{}\"? Its pods will be deleted.",
+                                    delete_name, delete_namespace
+                                ),
+                                confirm_label: "Delete".to_string(),
+                                cancel_label: "Cancel".to_string(),
+                                action: ConfirmAction::DeleteDeployment {
+                                    namespace: delete_namespace.clone(),
+                                    name: delete_name.clone(),
+                                },
+                            };
+                            st.confirm_dialog = Some(confirm_dialog);
                         })),
                 )
         })
