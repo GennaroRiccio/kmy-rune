@@ -34,6 +34,8 @@ pub struct EventSummary {
     pub event_type: EventType,
     pub reason: String,
     pub object: String,
+    #[serde(default)]
+    pub object_uid: Option<String>,
     pub message: String,
     pub source: String,
     pub count: i32,
@@ -63,17 +65,21 @@ impl KubeClient {
         };
 
         let mut summaries: Vec<EventSummary> = items.into_iter().map(event_to_summary).collect();
-        summaries.sort_by(|a, b| {
-            a.age_secs
-                .cmp(&b.age_secs)
-                .then_with(|| a.namespace.cmp(&b.namespace))
-                .then_with(|| a.name.cmp(&b.name))
-        });
+        sort_events(&mut summaries);
         Ok(summaries)
     }
 }
 
-fn event_to_summary(event: Event) -> EventSummary {
+pub(crate) fn sort_events(summaries: &mut [EventSummary]) {
+    summaries.sort_by(|a, b| {
+        a.age_secs
+            .cmp(&b.age_secs)
+            .then_with(|| a.namespace.cmp(&b.namespace))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+}
+
+pub(crate) fn event_to_summary(event: Event) -> EventSummary {
     let name = event.name_any();
     let namespace = event
         .namespace()
@@ -138,6 +144,7 @@ fn event_to_summary(event: Event) -> EventSummary {
         event_type,
         reason,
         object,
+        object_uid: event.involved_object.uid,
         message,
         source,
         count,

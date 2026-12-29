@@ -19,22 +19,38 @@ use crate::{
     config::ThemeMode,
     kube_client::{
         KubeClient,
-        deployments::DeploymentSummary,
+        deployments::{DeploymentDetail, DeploymentSummary},
         events::{EventSummary, EventType},
         gateway::{GatewaySummary, HttpRouteSummary},
         logs::LogLine,
-        namespaces::NamespaceSummary,
+        manifest::{EditableKind, ManifestEditPreview, Snapshot, create_template},
+        namespaces::{NamespaceDetail, NamespaceSummary},
         networking::{EndpointSummary, IngressBackend, IngressSummary},
         networkpolicies::NetworkPolicySummary,
-        nodes::NodeSummary,
+        nodes::{NodeDetail, NodeSummary},
         pods::{ContainerSummary, PodDetail, PodSummary},
-        services::ServiceSummary,
+        resources::{
+            ConfigMapSummary, CronJobSummary, DaemonSetSummary, JobSummary, SecretSummary,
+            StatefulSetSummary,
+        },
+        services::{ServiceDetail, ServiceSummary},
         volumes::{PvSummary, PvcSummary},
     },
     metrics::{MetricsCollector, MetricsSnapshot},
 };
 
 use super::bridge::Update;
+
+/// Lines kept per log buffer; old lines drop so a noisy pod cannot grow memory forever.
+const LOG_LINE_LIMIT: usize = 5_000;
+
+fn append_log_lines(target: &mut Vec<LogLine>, lines: impl IntoIterator<Item = LogLine>) {
+    target.extend(lines);
+    let excess = target.len().saturating_sub(LOG_LINE_LIMIT);
+    if excess > 0 {
+        target.drain(..excess);
+    }
+}
 
 /// Active navigation tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -51,6 +67,13 @@ pub enum NavTab {
     NetworkPolicies,
     Volumes,
     Metrics,
+    Connections,
+    ConfigMaps,
+    Secrets,
+    StatefulSets,
+    DaemonSets,
+    Jobs,
+    CronJobs,
     Logs,
     AppLogs,
     Events,
@@ -59,23 +82,62 @@ pub enum NavTab {
     HttpRoutes,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum InspectorTab {
+    #[default]
+    Describe,
+    Manifest,
+    Events,
+}
+
+#[derive(Default)]
+pub(crate) struct ListStatus {
+    pub loaded: bool,
+    pub error: Option<crate::error::Error>,
+}
+
+impl ListStatus {
+    pub fn error_message(&self, resource: &str) -> Option<String> {
+        let error = self.error.as_ref()?;
+        let forbidden = match error {
+            crate::error::Error::KubeClient(error) => {
+                matches!(error.as_ref(), kube::Error::Api(api) if api.code == 403)
+            }
+            crate::error::Error::NotPermitted(_) => true,
+            _ => false,
+        };
+        Some(if forbidden {
+            format!("No permission to list {resource}.")
+        } else {
+            format!("Could not load {resource}: {error}")
+        })
+    }
+}
+
 impl NavTab {
     /// Tabs in sidebar order.
     ///
     /// `Gateways` and `HttpRoutes` only render when the cluster exposes the
     /// Gateway API; see [`NavTab::needs_gateway_api`].
-    pub const ALL: [NavTab; 17] = [
+    pub const ALL: [NavTab; 24] = [
         NavTab::Overview,
         NavTab::Nodes,
         NavTab::Namespaces,
         NavTab::Pods,
         NavTab::Deployments,
+        NavTab::StatefulSets,
+        NavTab::DaemonSets,
+        NavTab::Jobs,
+        NavTab::CronJobs,
         NavTab::Services,
         NavTab::Ingresses,
         NavTab::Endpoints,
         NavTab::NetworkPolicies,
         NavTab::Volumes,
         NavTab::Metrics,
+        NavTab::Connections,
+        NavTab::ConfigMaps,
+        NavTab::Secrets,
         NavTab::Logs,
         NavTab::AppLogs,
         NavTab::Events,
@@ -91,12 +153,19 @@ impl NavTab {
             NavTab::Namespaces => "Namespaces",
             NavTab::Pods => "Pods",
             NavTab::Deployments => "Deployments",
+            NavTab::StatefulSets => "StatefulSets",
+            NavTab::DaemonSets => "DaemonSets",
+            NavTab::Jobs => "Jobs",
+            NavTab::CronJobs => "CronJobs",
             NavTab::Services => "Services",
             NavTab::Ingresses => "Ingresses",
             NavTab::Endpoints => "Endpoints",
             NavTab::NetworkPolicies => "Network Policies",
             NavTab::Volumes => "Volumes",
             NavTab::Metrics => "Metrics",
+            NavTab::Connections => "Connections",
+            NavTab::ConfigMaps => "Config Maps",
+            NavTab::Secrets => "Secrets",
             NavTab::Logs => "Logs",
             NavTab::AppLogs => "App Logs",
             NavTab::Events => "Events",
@@ -114,6 +183,10 @@ impl NavTab {
 
 /// Global app state (passed to all Rune views).
 pub struct AppState {
+    pub(crate) tools: super::views::connections::Tools,
+    pub(crate) chart: super::views::metrics::Chart,
+    pub context_menu: bool,
+    pub switching_to: Option<String>,
     // --- backend handles ---
     pub kube: Arc<KubeClient>,
     pub metrics: Arc<MetricsCollector>,
@@ -141,6 +214,12 @@ pub struct AppState {
     pub pods: Vec<PodSummary>,
     pub deployments: Vec<DeploymentSummary>,
     pub services: Vec<ServiceSummary>,
+    pub config_maps: Vec<ConfigMapSummary>,
+    pub secrets: Vec<SecretSummary>,
+    pub stateful_sets: Vec<StatefulSetSummary>,
+    pub daemon_sets: Vec<DaemonSetSummary>,
+    pub jobs: Vec<JobSummary>,
+    pub cron_jobs: Vec<CronJobSummary>,
     pub ingresses: Vec<IngressSummary>,
     pub endpoints: Vec<EndpointSummary>,
     pub network_policies: Vec<NetworkPolicySummary>,
@@ -165,20 +244,47 @@ pub struct AppState {
     /// Fetched detail for that pod; `None` while loading or when closed.
     pub pod_detail: Option<PodDetail>,
     pub pod_detail_loading: bool,
-    /// Whether the panel shows the manifest instead of the describe view.
-    pub pod_detail_manifest: bool,
+    pub(crate) pod_inspector_tab: InspectorTab,
+    pub(crate) pod_detail_error: Option<String>,
+    pub(crate) inspector_width: f32,
+    pub(crate) deployment_inspector: Option<DeploymentInspector>,
+    deployment_request: u64,
+    pub(crate) node_inspector: Option<NodeInspector>,
+    pub(crate) service_inspector: Option<ServiceInspector>,
+    pub(crate) namespace_inspector: Option<NamespaceInspector>,
+    /// Command palette overlay and keyboard selection.
+    pub(crate) palette_open: bool,
+    pub(crate) palette_query: TextEdit,
+    pub(crate) palette_index: usize,
+    pub(crate) pod_menu: Option<(String, String, f32, f32)>,
+    pub(crate) pod_list_status: ListStatus,
+    pub(crate) event_list_status: ListStatus,
     pub log_lines: Vec<LogLine>,
     pub log_streaming: bool,
     /// Container followed in the Logs tab; `None` means the pod default.
     pub log_container: Option<String>,
     /// Read the previous instance's logs (the one before the last restart).
     pub log_previous: bool,
+    /// Substring filtered into the Logs view; the full buffer is kept.
+    pub log_search_query: String,
+    pub log_search_edit: TextEdit,
+    /// While paused, new lines collect in `log_paused_lines` instead of the view.
+    pub log_paused: bool,
+    pub log_paused_lines: Vec<LogLine>,
+    pub log_export_open: bool,
+    pub log_export_path: TextEdit,
+    pub log_export_error: Option<String>,
 
     // --- alerts ---
     pub active_alerts: Vec<Alert>,
 
     // --- UI state ---
     pub app_title: String,
+    pub(crate) window_width: f32,
+    pub(crate) ns_menu_anchor: (f32, f32),
+    pub(crate) sidebar_collapsed: bool,
+    pub(crate) last_refresh: Option<chrono::DateTime<chrono::Utc>>,
+    pub(crate) refresh_failed: bool,
     pub dark: bool,
     /// Where a theme toggle is persisted; `None` keeps it in memory only.
     pub theme_state_path: Option<PathBuf>,
@@ -195,6 +301,9 @@ pub struct AppState {
     pub app_logs_rev: u64,
     pub events_warnings_only: bool,
     pub deploy_dialog: Option<DeployDialogState>,
+    /// Open manifest editor for an existing manifest or a new resource.
+    pub manifest_editor: Option<ManifestEditorState>,
+    manifest_request: u64,
     /// Open "read file from container" dialog.
     pub file_dialog: Option<FileDialogState>,
     /// Path typed in that dialog; kept outside it so the text input never
@@ -204,6 +313,47 @@ pub struct AppState {
     /// Transient action results shown in the corner.
     pub toasts: Vec<ToastItem>,
     next_toast_id: u64,
+}
+
+pub(crate) struct NodeInspector {
+    pub name: String,
+    pub tab: InspectorTab,
+    pub detail: Option<crate::error::Result<NodeDetail>>,
+    request: u64,
+}
+pub(crate) struct ServiceInspector {
+    pub namespace: String,
+    pub name: String,
+    pub tab: InspectorTab,
+    pub detail: Option<crate::error::Result<ServiceDetail>>,
+    request: u64,
+}
+pub(crate) struct NamespaceInspector {
+    pub name: String,
+    pub tab: InspectorTab,
+    pub detail: Option<crate::error::Result<NamespaceDetail>>,
+    request: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PaletteAction {
+    Navigate(NavTab),
+    Refresh,
+    ToggleTheme,
+    NewNamespace,
+}
+
+pub(crate) struct PaletteEntry {
+    pub label: String,
+    pub hint: String,
+    pub action: PaletteAction,
+}
+
+pub(crate) struct DeploymentInspector {
+    pub namespace: String,
+    pub name: String,
+    pub tab: InspectorTab,
+    pub detail: Option<crate::error::Result<DeploymentDetail>>,
 }
 
 /// One transient notification: the result of a cluster action.
@@ -222,10 +372,18 @@ pub const TOAST_TTL: Duration = Duration::from_secs(6);
 /// How many toasts are kept at once.
 const TOAST_LIMIT: usize = 4;
 
+/// Maximum size of a Deployment manifest loaded from disk.
+const DEPLOY_FILE_LIMIT: u64 = 2 * 1024 * 1024;
+
 /// State for the deploy-manifest dialog.
 #[derive(Debug, Clone)]
 pub struct DeployDialogState {
+    pub busy: bool,
+    pub preview: Option<crate::kube_client::deployments::ManifestPreview>,
     pub yaml_text: TextEdit,
+    pub manifest_path: TextEdit,
+    /// Name of the last file loaded successfully, shown beside the path field.
+    pub file_note: Option<String>,
     pub target_namespace: String,
     pub error: Option<String>,
 }
@@ -234,8 +392,125 @@ impl DeployDialogState {
     /// Open an empty YAML editor targeting `namespace`.
     pub fn new(namespace: impl Into<String>) -> Self {
         Self {
+            busy: false,
+            preview: None,
             yaml_text: TextEdit::default(),
+            manifest_path: TextEdit::default(),
+            file_note: None,
             target_namespace: namespace.into(),
+            error: None,
+        }
+    }
+
+    /// Replace the editor draft with the contents of a local YAML file.
+    ///
+    /// The current draft survives failed reads so a typo in the path cannot
+    /// destroy unsaved edits. A successful load clears any previous preview
+    /// and error so the new file must go through dry-run before it can apply.
+    pub fn load_manifest_file(&mut self) -> bool {
+        let raw = self.manifest_path.text.trim();
+        if raw.is_empty() {
+            self.error = Some("Enter the path of a Deployment YAML file.".into());
+            return false;
+        }
+        let path = std::path::Path::new(raw);
+        let metadata = match std::fs::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                self.error = Some(format!("Cannot open {raw}: {error}"));
+                return false;
+            }
+        };
+        if metadata.is_dir() {
+            self.error = Some(format!("{raw} is a directory, not a manifest file."));
+            return false;
+        }
+        if metadata.len() > DEPLOY_FILE_LIMIT {
+            self.error = Some(format!(
+                "{raw} is larger than {} MiB.",
+                DEPLOY_FILE_LIMIT / (1024 * 1024)
+            ));
+            return false;
+        }
+        let content = match std::fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(error) => {
+                self.error = Some(format!("Cannot read {raw}: {error}"));
+                return false;
+            }
+        };
+        let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
+        if content.trim().is_empty() {
+            self.error = Some(format!("{raw} is empty."));
+            return false;
+        }
+        let bytes = content.len();
+        let label = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or(raw);
+        self.yaml_text = TextEdit::new(content.to_owned());
+        self.preview = None;
+        self.error = None;
+        self.file_note = Some(format!("Loaded {label} · {bytes} bytes"));
+        true
+    }
+}
+
+/// State for the "edit live manifest" dialog.
+#[derive(Debug, Clone)]
+pub struct ManifestEditorState {
+    pub kind: EditableKind,
+    pub namespace: String,
+    pub name: String,
+    pub request: u64,
+    pub loading: bool,
+    /// True when the editor is creating a new object rather than editing a live one.
+    pub creating: bool,
+    pub original: Option<Snapshot>,
+    pub busy: bool,
+    pub yaml_text: TextEdit,
+    pub preview: Option<ManifestEditPreview>,
+    pub error: Option<String>,
+}
+
+impl ManifestEditorState {
+    fn new(
+        kind: EditableKind,
+        namespace: impl Into<String>,
+        name: impl Into<String>,
+        request: u64,
+    ) -> Self {
+        Self {
+            kind,
+            namespace: namespace.into(),
+            name: name.into(),
+            request,
+            loading: true,
+            creating: false,
+            original: None,
+            busy: false,
+            yaml_text: TextEdit::default(),
+            preview: None,
+            error: None,
+        }
+    }
+
+    fn new_create(kind: EditableKind, namespace: impl Into<String>, request: u64) -> Self {
+        let namespace = namespace.into();
+        let yaml = create_template(kind, &namespace);
+        Self {
+            kind,
+            name: String::new(),
+            namespace,
+            request,
+            loading: false,
+            creating: true,
+            original: None,
+            busy: false,
+            yaml_text: TextEdit::new(yaml),
+            preview: None,
             error: None,
         }
     }
@@ -284,18 +559,40 @@ pub struct ConfirmDialogState {
 /// Action to execute on confirm.
 #[derive(Debug, Clone)]
 pub enum ConfirmAction {
-    DeletePod { namespace: String, name: String },
-    DeleteDeployment { namespace: String, name: String },
-    RestartDeployment { namespace: String, name: String },
-    CordonNode { name: String },
-    UncordonNode { name: String },
-    DeleteNamespace { name: String },
+    DeletePod {
+        namespace: String,
+        name: String,
+    },
+    DeleteDeployment {
+        namespace: String,
+        name: String,
+    },
+    RestartDeployment {
+        namespace: String,
+        name: String,
+    },
+    CordonNode {
+        name: String,
+    },
+    UncordonNode {
+        name: String,
+    },
+    DeleteNamespace {
+        name: String,
+    },
+    DeleteResource {
+        kind: EditableKind,
+        namespace: String,
+        name: String,
+    },
 }
 
 /// Commands dispatched by event handlers that require async Kubernetes calls.
 /// The background refresh task processes these.
 #[derive(Debug)]
 pub enum UiEvent {
+    StartSession(super::sessions::Job),
+    SwitchContext(String),
     RefreshAll,
     ScaleDeployment {
         namespace: String,
@@ -312,6 +609,24 @@ pub enum UiEvent {
     },
     /// Fetch a pod's describe data and manifest for the detail panel.
     LoadPodDetail {
+        namespace: String,
+        name: String,
+    },
+    LoadNodeDetail {
+        request: u64,
+        name: String,
+    },
+    LoadServiceDetail {
+        request: u64,
+        namespace: String,
+        name: String,
+    },
+    LoadNamespaceDetail {
+        request: u64,
+        name: String,
+    },
+    LoadDeploymentDetail {
+        request: u64,
         namespace: String,
         name: String,
     },
@@ -334,9 +649,39 @@ pub enum UiEvent {
     DeleteNamespace {
         name: String,
     },
-    ApplyManifest {
+    DeleteResource {
+        kind: EditableKind,
+        namespace: String,
+        name: String,
+    },
+    PreviewManifest {
         namespace: String,
         yaml: String,
+    },
+    ApplyManifest(crate::kube_client::deployments::ManifestPreview),
+    LoadManifestForEdit {
+        request: u64,
+        kind: EditableKind,
+        namespace: String,
+        name: String,
+    },
+    PreviewManifestEdit {
+        request: u64,
+        kind: EditableKind,
+        namespace: String,
+        name: String,
+        original: Snapshot,
+        yaml: String,
+    },
+    PreviewManifestCreate {
+        request: u64,
+        kind: EditableKind,
+        namespace: String,
+        yaml: String,
+    },
+    ApplyManifestEdit {
+        request: u64,
+        preview: ManifestEditPreview,
     },
     StreamLogs {
         namespace: String,
@@ -365,6 +710,10 @@ impl AppState {
     ) -> Self {
         Self {
             kube,
+            context_menu: false,
+            tools: Default::default(),
+            chart: Default::default(),
+            switching_to: None,
             metrics,
             alerts,
             updates,
@@ -380,6 +729,12 @@ impl AppState {
             pods: Vec::new(),
             deployments: Vec::new(),
             services: Vec::new(),
+            config_maps: Vec::new(),
+            secrets: Vec::new(),
+            stateful_sets: Vec::new(),
+            daemon_sets: Vec::new(),
+            jobs: Vec::new(),
+            cron_jobs: Vec::new(),
             ingresses: Vec::new(),
             endpoints: Vec::new(),
             network_policies: Vec::new(),
@@ -396,13 +751,38 @@ impl AppState {
             selected_pod_detail: None,
             pod_detail: None,
             pod_detail_loading: false,
-            pod_detail_manifest: false,
+            pod_inspector_tab: InspectorTab::default(),
+            pod_detail_error: None,
+            inspector_width: 395.0,
+            deployment_inspector: None,
+            deployment_request: 0,
+            node_inspector: None,
+            service_inspector: None,
+            namespace_inspector: None,
+            palette_open: false,
+            palette_query: TextEdit::default(),
+            palette_index: 0,
+            pod_menu: None,
+            pod_list_status: ListStatus::default(),
+            event_list_status: ListStatus::default(),
             log_lines: Vec::new(),
             log_streaming: false,
             log_container: None,
             log_previous: false,
+            log_search_query: String::new(),
+            log_search_edit: TextEdit::default(),
+            log_paused: false,
+            log_paused_lines: Vec::new(),
+            log_export_open: false,
+            log_export_path: TextEdit::default(),
+            log_export_error: None,
             active_alerts: Vec::new(),
             app_title: crate::config::default_window_title(),
+            window_width: 1400.0,
+            ns_menu_anchor: (0.0, 0.0),
+            sidebar_collapsed: false,
+            last_refresh: None,
+            refresh_failed: false,
             dark,
             theme_state_path: None,
             loading: false,
@@ -414,6 +794,8 @@ impl AppState {
             app_logs_rev: 0,
             events_warnings_only: false,
             deploy_dialog: None,
+            manifest_editor: None,
+            manifest_request: 0,
             file_dialog: None,
             file_path_edit: TextEdit::default(),
             confirm_dialog: None,
@@ -425,13 +807,57 @@ impl AppState {
     /// Fold one worker update into the state.
     pub fn apply(&mut self, update: Update) {
         match update {
-            Update::Loading(loading) => self.loading = loading,
+            Update::Connected(connection) => {
+                let backend = connection.backend;
+                let mut next = Self::new(
+                    backend.kube.clone(),
+                    backend.metrics.clone(),
+                    backend.alerts.clone(),
+                    connection.updates,
+                    connection.commands,
+                    self.dark,
+                );
+                next.app_title = std::mem::take(&mut self.app_title);
+                next.theme_state_path = self.theme_state_path.take();
+                next.window_width = self.window_width;
+                next.sidebar_collapsed = self.sidebar_collapsed;
+                next.inspector_width = self.inspector_width;
+                next.loading = true;
+                *self = next;
+            }
+            Update::SwitchFailed(message) => {
+                self.switching_to = None;
+                self.push_toast(false, format!("Could not switch to {message}"));
+            }
+            Update::Loading(loading) => {
+                self.loading = loading;
+                if loading {
+                    self.refresh_failed = false;
+                } else {
+                    self.last_refresh = Some(chrono::Utc::now());
+                }
+            }
+            Update::ListFailed(tab, message) => {
+                self.refresh_failed = true;
+                match tab {
+                    NavTab::Pods => self.pod_list_status.error = Some(message),
+                    NavTab::Events => self.event_list_status.error = Some(message),
+                    _ => self.error_message = Some(message.to_string()),
+                }
+            }
             Update::Error(message) => {
                 self.error_message = Some(message);
-                self.loading = false;
+                self.refresh_failed |= self.loading;
             }
             Update::Namespaces(namespaces) => {
                 self.available_namespaces = namespaces.iter().map(|n| n.name.clone()).collect();
+                if self
+                    .namespace_inspector
+                    .as_ref()
+                    .is_some_and(|i| !self.available_namespaces.contains(&i.name))
+                {
+                    self.namespace_inspector = None;
+                }
                 self.namespaces = namespaces;
                 // A deleted namespace must not stay selected: its pods are gone.
                 if let Some(selected) = &self.selected_namespace
@@ -440,8 +866,11 @@ impl AppState {
                     self.selected_namespace = None;
                 }
             }
-            Update::Nodes(nodes) => self.nodes = nodes,
             Update::Pods(pods) => {
+                self.pod_list_status = ListStatus {
+                    loaded: true,
+                    error: None,
+                };
                 self.pods = pods;
                 // A pod that left the list must not keep the panel open.
                 if let Some((ns, name)) = &self.selected_pod_detail
@@ -450,13 +879,66 @@ impl AppState {
                         .iter()
                         .any(|p| &p.namespace == ns && &p.name == name)
                 {
-                    self.selected_pod_detail = None;
-                    self.pod_detail = None;
-                    self.pod_detail_loading = false;
+                    self.close_pod_detail();
                 }
             }
-            Update::Deployments(deployments) => self.deployments = deployments,
-            Update::Services(services) => self.services = services,
+            Update::Deployments(deployments) => {
+                if self.deployment_inspector.as_ref().is_some_and(|inspector| {
+                    !deployments
+                        .iter()
+                        .any(|d| d.namespace == inspector.namespace && d.name == inspector.name)
+                }) {
+                    self.deployment_inspector = None;
+                }
+                self.deployments = deployments;
+            }
+            Update::Services(services) => {
+                if self.service_inspector.as_ref().is_some_and(|i| {
+                    !services
+                        .iter()
+                        .any(|s| s.namespace == i.namespace && s.name == i.name)
+                }) {
+                    self.service_inspector = None;
+                }
+                self.services = services;
+            }
+            Update::Nodes(nodes) => {
+                if self
+                    .node_inspector
+                    .as_ref()
+                    .is_some_and(|i| !nodes.iter().any(|n| n.name == i.name))
+                {
+                    self.node_inspector = None;
+                }
+                self.nodes = nodes;
+            }
+            Update::ConfigMaps(items) => self.config_maps = items,
+            Update::Secrets(items) => self.secrets = items,
+            Update::StatefulSets(items) => self.stateful_sets = items,
+            Update::DaemonSets(items) => self.daemon_sets = items,
+            Update::Jobs(items) => self.jobs = items,
+            Update::CronJobs(items) => self.cron_jobs = items,
+            Update::NodeDetail { request, detail } => {
+                if let Some(i) = &mut self.node_inspector
+                    && i.request == request
+                {
+                    i.detail = Some(detail.map(|d| *d));
+                }
+            }
+            Update::ServiceDetail { request, detail } => {
+                if let Some(i) = &mut self.service_inspector
+                    && i.request == request
+                {
+                    i.detail = Some(detail.map(|d| *d));
+                }
+            }
+            Update::NamespaceDetail { request, detail } => {
+                if let Some(i) = &mut self.namespace_inspector
+                    && i.request == request
+                {
+                    i.detail = Some(detail.map(|d| *d));
+                }
+            }
             Update::Ingresses(ingresses) => {
                 self.ingresses = ingresses;
                 // A deleted ingress must not keep the detail panel open.
@@ -491,49 +973,115 @@ impl AppState {
             }
             Update::Gateways(gateways) => self.gateways = gateways,
             Update::HttpRoutes(routes) => self.http_routes = routes,
-            Update::Volumes { pvs, pvcs } => {
-                self.pvs = pvs;
-                self.pvcs = pvcs;
+            Update::PersistentVolumes(pvs) => self.pvs = pvs,
+            Update::Claims(pvcs) => self.pvcs = pvcs,
+            Update::Events(events) => {
+                self.event_list_status = ListStatus {
+                    loaded: true,
+                    error: None,
+                };
+                self.events = events;
             }
-            Update::Events(events) => self.events = events,
             Update::Alerts(alerts) => self.active_alerts = alerts,
             Update::Metrics(snapshot) => self.metrics_snapshot = snapshot,
-            Update::ManifestError {
-                namespace,
-                yaml,
-                message,
-            } => {
-                // Reopen the editor with the text intact so the user can fix it.
-                self.deploy_dialog = Some(DeployDialogState {
-                    yaml_text: TextEdit::new(yaml),
-                    target_namespace: namespace,
-                    error: Some(message),
-                });
-                self.loading = false;
+            Update::ManifestApplied => self.deploy_dialog = None,
+            Update::ManifestResult(result) => {
+                if let Some(dialog) = &mut self.deploy_dialog {
+                    dialog.busy = false;
+                    match result {
+                        Ok(preview) => dialog.preview = Some(preview),
+                        Err(message) => dialog.error = Some(message),
+                    }
+                }
+            }
+            Update::ManifestForEdit { request, result } => {
+                if let Some(editor) = &mut self.manifest_editor
+                    && editor.request == request
+                {
+                    editor.loading = false;
+                    match result {
+                        Ok(snapshot) => {
+                            editor.yaml_text = TextEdit::new(snapshot.yaml.clone());
+                            editor.original = Some(snapshot);
+                            editor.error = None;
+                        }
+                        Err(message) => editor.error = Some(message),
+                    }
+                }
+            }
+            Update::ManifestEditResult { request, result } => {
+                if let Some(editor) = &mut self.manifest_editor
+                    && editor.request == request
+                {
+                    editor.busy = false;
+                    match result {
+                        Ok(preview) => {
+                            editor.preview = Some(preview);
+                            editor.error = None;
+                        }
+                        Err(message) => {
+                            editor.preview = None;
+                            editor.error = Some(message);
+                        }
+                    }
+                }
+            }
+            Update::ManifestEditApplied { request } => {
+                if self
+                    .manifest_editor
+                    .as_ref()
+                    .is_some_and(|e| e.request == request)
+                {
+                    let editor = self.manifest_editor.take().unwrap();
+                    match editor.kind {
+                        EditableKind::Pod
+                            if self.selected_pod_detail.as_ref().is_some_and(|(ns, n)| {
+                                ns == &editor.namespace && n == &editor.name
+                            }) =>
+                        {
+                            self.open_pod_detail(&editor.namespace, &editor.name);
+                            self.pod_inspector_tab = InspectorTab::Manifest;
+                        }
+                        EditableKind::Service => self.reload_service_detail(),
+                        _ => {}
+                    }
+                }
             }
             Update::LogLines(lines) => {
-                self.log_lines.extend(lines);
-                // Keep the buffer bounded; the view sticks to the tail.
-                let excess = self.log_lines.len().saturating_sub(5_000);
-                if excess > 0 {
-                    self.log_lines.drain(..excess);
+                if self.log_paused {
+                    append_log_lines(&mut self.log_paused_lines, lines);
+                } else {
+                    append_log_lines(&mut self.log_lines, lines);
                 }
             }
             Update::PodDetail(detail) => {
-                self.pod_detail_loading = false;
                 // A response for a pod the user already navigated away from is
                 // stale: the panel must not show the previous pod's data.
                 if self.selected_pod_detail.as_ref()
                     == Some(&(detail.namespace.clone(), detail.name.clone()))
                 {
+                    self.pod_detail_loading = false;
                     self.pod_detail = Some(*detail);
                 }
             }
-            Update::PodDetailFailed(message) => {
-                self.pod_detail_loading = false;
-                self.error_message = Some(message);
+            Update::PodDetailFailed {
+                namespace,
+                name,
+                message,
+            } => {
+                if self.selected_pod_detail.as_ref() == Some(&(namespace, name)) {
+                    self.pod_detail_loading = false;
+                    self.pod_detail_error = Some(message);
+                }
             }
             Update::LogStreamEnded => self.log_streaming = false,
+            Update::DeploymentDetail { request, detail } => {
+                if request == self.deployment_request
+                    && let Some(inspector) = &mut self.deployment_inspector
+                {
+                    inspector.detail = Some(detail.map(|detail| *detail));
+                }
+            }
             Update::ContainerFile(content) => {
                 if let Some(dialog) = &mut self.file_dialog {
                     dialog.output = Some(content);
@@ -569,13 +1117,91 @@ impl AppState {
         changed
     }
 
+    pub fn switch_context(&mut self, context: &str) {
+        self.context_menu = false;
+        if self.switching_to.is_some()
+            || self.kube.context.as_deref() == Some(context)
+            || self.confirm_dialog.is_some()
+            || self.deploy_dialog.is_some()
+            || self.manifest_editor.is_some()
+            || self.file_dialog.is_some()
+            || self.ns_create_open
+        {
+            return;
+        }
+        if self
+            .cmd_tx
+            .send(UiEvent::SwitchContext(context.into()))
+            .is_ok()
+        {
+            self.switching_to = Some(context.into());
+        } else {
+            self.push_toast(false, "Cluster worker unavailable");
+        }
+    }
+
     /// Queue a command for the background worker.
     pub fn dispatch(&self, event: UiEvent) {
+        if self.switching_to.is_some() {
+            return;
+        }
         let _ = self.cmd_tx.send(event);
+    }
+
+    pub(crate) fn edit_manifest(&mut self, kind: EditableKind, namespace: &str, name: &str) {
+        self.manifest_request += 1;
+        let request = self.manifest_request;
+        self.manifest_editor = Some(ManifestEditorState::new(kind, namespace, name, request));
+        self.dispatch(UiEvent::LoadManifestForEdit {
+            request,
+            kind,
+            namespace: namespace.into(),
+            name: name.into(),
+        });
+    }
+
+    /// Open an empty template editor for a new supported resource.
+    pub(crate) fn create_manifest(&mut self, kind: EditableKind, namespace: &str) {
+        if !kind.supports_create() {
+            self.push_toast(false, format!("Creating {} is not supported", kind.label()));
+            return;
+        }
+        self.manifest_request += 1;
+        let request = self.manifest_request;
+        self.manifest_editor = Some(ManifestEditorState::new_create(kind, namespace, request));
+    }
+
+    /// Ask for confirmation before deleting a supported resource.
+    pub(crate) fn confirm_delete_resource(
+        &mut self,
+        kind: EditableKind,
+        namespace: &str,
+        name: &str,
+    ) {
+        if !kind.supports_delete() {
+            self.push_toast(false, format!("Deleting {} is not supported", kind.label()));
+            return;
+        }
+        self.confirm_dialog = Some(ConfirmDialogState {
+            title: format!("Delete {}", kind.label()),
+            message: format!(
+                "Delete {} {namespace}/{name}? Kubernetes will clean up owned resources using the default propagation policy. This cannot be undone.",
+                kind.label()
+            ),
+            confirm_label: "Delete".into(),
+            cancel_label: "Cancel".into(),
+            action: ConfirmAction::DeleteResource {
+                kind,
+                namespace: namespace.into(),
+                name: name.into(),
+            },
+        });
     }
 
     /// Open the detail panel for a pod and fetch its manifest.
     pub fn open_pod_detail(&mut self, namespace: &str, name: &str) {
+        self.pod_inspector_tab = InspectorTab::Describe;
+        self.pod_detail_error = None;
         self.selected_pod_detail = Some((namespace.to_string(), name.to_string()));
         self.pod_detail = None;
         self.pod_detail_loading = true;
@@ -587,9 +1213,34 @@ impl AppState {
 
     /// Close the pod detail panel.
     pub fn close_pod_detail(&mut self) {
+        self.pod_detail_error = None;
         self.selected_pod_detail = None;
         self.pod_detail = None;
         self.pod_detail_loading = false;
+    }
+
+    pub(crate) fn open_deployment_detail(&mut self, namespace: &str, name: &str) {
+        self.active_tab = NavTab::Deployments;
+        self.deployment_inspector = Some(DeploymentInspector {
+            namespace: namespace.into(),
+            name: name.into(),
+            tab: InspectorTab::Describe,
+            detail: None,
+        });
+        self.reload_deployment_detail();
+    }
+
+    pub(crate) fn reload_deployment_detail(&mut self) {
+        if let Some(inspector) = &mut self.deployment_inspector {
+            self.deployment_request += 1;
+            inspector.detail = None;
+            let event = UiEvent::LoadDeploymentDetail {
+                request: self.deployment_request,
+                namespace: inspector.namespace.clone(),
+                name: inspector.name.clone(),
+            };
+            self.dispatch(event);
+        }
     }
 
     /// Push a toast with the outcome of an action, keeping only the newest few.
@@ -629,6 +1280,8 @@ impl AppState {
     pub fn select_namespace(&mut self, namespace: Option<String>) {
         if self.selected_namespace != namespace {
             self.close_pod_detail();
+            self.deployment_inspector = None;
+            self.service_inspector = None;
         }
         self.selected_namespace = namespace;
         self.ns_menu_open = false;
@@ -749,6 +1402,10 @@ impl AppState {
         };
         self.log_container = container.clone();
         self.log_lines.clear();
+        self.log_paused = false;
+        self.log_paused_lines.clear();
+        self.log_export_open = false;
+        self.log_export_error = None;
         self.log_streaming = true;
         self.dispatch(UiEvent::StreamLogs {
             namespace: namespace.to_string(),
@@ -756,6 +1413,259 @@ impl AppState {
             container,
             previous: self.log_previous,
         });
+    }
+
+    /// Pause freezes what the Logs tab shows while the worker keeps following.
+    pub fn toggle_log_pause(&mut self) {
+        if self.log_paused {
+            self.resume_logs();
+        } else {
+            self.log_paused = true;
+        }
+    }
+
+    /// Resume the live tail and fold in every line buffered while paused.
+    pub fn resume_logs(&mut self) {
+        if !self.log_paused {
+            return;
+        }
+        self.log_paused = false;
+        let buffered = std::mem::take(&mut self.log_paused_lines);
+        append_log_lines(&mut self.log_lines, buffered);
+    }
+
+    /// Drop the displayed lines and any paused buffer.
+    pub fn clear_logs(&mut self) {
+        self.log_lines.clear();
+        self.log_paused_lines.clear();
+        self.log_paused = false;
+        self.log_export_error = None;
+    }
+
+    /// Lines matching the current Logs search, in arrival order.
+    pub fn visible_log_lines(&self) -> impl Iterator<Item = &LogLine> {
+        let query = self.log_search_query.trim().to_lowercase();
+        self.log_lines
+            .iter()
+            .filter(move |line| query.is_empty() || line.line.to_lowercase().contains(&query))
+    }
+
+    pub fn log_match_count(&self) -> usize {
+        self.visible_log_lines().count()
+    }
+
+    /// Visible lines as plain text, used for clipboard copy and file export.
+    pub fn log_text(&self) -> String {
+        self.visible_log_lines()
+            .map(|line| line.line.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Open the inline export form with a timestamped path suggestion.
+    pub fn open_log_export(&mut self) {
+        let subject = self.selected_pod.as_deref().unwrap_or("pod");
+        let container = self.log_container.as_deref().unwrap_or("container");
+        let safe = |value: &str| {
+            value
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                        c
+                    } else {
+                        '-'
+                    }
+                })
+                .collect::<String>()
+        };
+        let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let file = format!(
+            "kmy-rune-{}-{}-{}.log",
+            safe(subject),
+            safe(container),
+            chrono::Local::now().format("%Y%m%d-%H%M%S")
+        );
+        let path = dir.join(file);
+        self.log_export_path = TextEdit::new(path.to_string_lossy().into_owned());
+        self.log_export_open = true;
+        self.log_export_error = None;
+    }
+
+    /// Write the currently visible lines to the path in the export form.
+    pub fn save_log_export(&mut self) -> bool {
+        let path = self.log_export_path.text.trim().to_string();
+        if path.is_empty() {
+            self.log_export_error = Some("Enter a file path first.".to_string());
+            return false;
+        }
+        if self.log_lines.is_empty() {
+            self.log_export_error = Some("No log lines to export.".to_string());
+            return false;
+        }
+        let text = self.log_text();
+        let content = if text.is_empty() {
+            text
+        } else {
+            format!("{text}\n")
+        };
+        match std::fs::write(&path, content) {
+            Ok(()) => {
+                self.log_export_open = false;
+                self.log_export_error = None;
+                self.push_toast(true, format!("Exported logs to {path}"));
+                true
+            }
+            Err(error) => {
+                self.log_export_error = Some(format!("Export failed: {error}"));
+                false
+            }
+        }
+    }
+
+    /// Open one of the three live detail inspectors. Closing the others keeps
+    /// one cache/request slot visible per tab.
+    pub(crate) fn open_node_detail(&mut self, name: &str) {
+        self.node_inspector = Some(NodeInspector {
+            name: name.into(),
+            tab: InspectorTab::Describe,
+            detail: None,
+            request: 0,
+        });
+        self.reload_node_detail();
+    }
+    pub(crate) fn reload_node_detail(&mut self) {
+        if let Some(i) = &mut self.node_inspector {
+            i.request += 1;
+            i.detail = None;
+            let (request, name) = (i.request, i.name.clone());
+            self.dispatch(UiEvent::LoadNodeDetail { request, name });
+        }
+    }
+    pub(crate) fn open_service_detail(&mut self, namespace: &str, name: &str) {
+        self.service_inspector = Some(ServiceInspector {
+            namespace: namespace.into(),
+            name: name.into(),
+            tab: InspectorTab::Describe,
+            detail: None,
+            request: 0,
+        });
+        self.reload_service_detail();
+    }
+    pub(crate) fn reload_service_detail(&mut self) {
+        if let Some(i) = &mut self.service_inspector {
+            i.request += 1;
+            i.detail = None;
+            let (request, namespace, name) = (i.request, i.namespace.clone(), i.name.clone());
+            self.dispatch(UiEvent::LoadServiceDetail {
+                request,
+                namespace,
+                name,
+            });
+        }
+    }
+    pub(crate) fn open_namespace_detail(&mut self, name: &str) {
+        self.namespace_inspector = Some(NamespaceInspector {
+            name: name.into(),
+            tab: InspectorTab::Describe,
+            detail: None,
+            request: 0,
+        });
+        self.reload_namespace_detail();
+    }
+    pub(crate) fn reload_namespace_detail(&mut self) {
+        if let Some(i) = &mut self.namespace_inspector {
+            i.request += 1;
+            i.detail = None;
+            let (request, name) = (i.request, i.name.clone());
+            self.dispatch(UiEvent::LoadNamespaceDetail { request, name });
+        }
+    }
+
+    pub(crate) fn open_palette(&mut self) {
+        self.palette_open = true;
+        self.palette_query = TextEdit::default();
+        self.palette_index = 0;
+        self.ns_menu_open = false;
+        self.context_menu = false;
+        self.pod_menu = None;
+    }
+    pub(crate) fn close_palette(&mut self) {
+        self.palette_open = false;
+        self.palette_query = TextEdit::default();
+        self.palette_index = 0;
+    }
+    /// Every navigation target plus the handful of actions that aren't a tab.
+    pub(crate) fn palette_entries(&self) -> Vec<PaletteEntry> {
+        let query = self.palette_query.text.trim().to_lowercase();
+        let mut entries: Vec<PaletteEntry> = NavTab::ALL
+            .into_iter()
+            .filter(|tab| !tab.needs_gateway_api() || self.gateway_api)
+            .map(|tab| PaletteEntry {
+                label: format!("Go to {}", tab.label()),
+                hint: "Navigate".into(),
+                action: PaletteAction::Navigate(tab),
+            })
+            .collect();
+        entries.extend([
+            PaletteEntry {
+                label: "Refresh cluster data".into(),
+                hint: "Action".into(),
+                action: PaletteAction::Refresh,
+            },
+            PaletteEntry {
+                label: "Toggle dark / light theme".into(),
+                hint: "Action".into(),
+                action: PaletteAction::ToggleTheme,
+            },
+            PaletteEntry {
+                label: "Create namespace".into(),
+                hint: "Action".into(),
+                action: PaletteAction::NewNamespace,
+            },
+        ]);
+        if !query.is_empty() {
+            entries.retain(|entry| {
+                format!("{} {}", entry.label, entry.hint)
+                    .to_lowercase()
+                    .contains(&query)
+            });
+        }
+        entries
+    }
+    pub(crate) fn move_palette(&mut self, delta: i32) {
+        let len = self.palette_entries().len();
+        if len == 0 {
+            self.palette_index = 0;
+            return;
+        }
+        self.palette_index = (self.palette_index as i32 + delta).rem_euclid(len as i32) as usize;
+    }
+    pub(crate) fn run_palette(&mut self) {
+        let Some(entry) = self
+            .palette_entries()
+            .get(self.palette_index)
+            .map(|e| e.action)
+        else {
+            self.close_palette();
+            return;
+        };
+        self.close_palette();
+        match entry {
+            PaletteAction::Navigate(tab) => {
+                self.active_tab = tab;
+                self.ns_menu_open = false;
+                self.pod_menu = None;
+            }
+            PaletteAction::Refresh => {
+                self.error_message = None;
+                self.dispatch(UiEvent::RefreshAll);
+            }
+            PaletteAction::ToggleTheme => self.toggle_theme(),
+            PaletteAction::NewNamespace => {
+                self.active_tab = NavTab::Namespaces;
+                self.open_namespace_form();
+            }
+        }
     }
 
     /// Filter pods by search query and selected namespace.
@@ -1008,6 +1918,84 @@ impl AppState {
         })
     }
 
+    pub fn filtered_config_maps(&self) -> impl Iterator<Item = &ConfigMapSummary> {
+        let ns = self.selected_namespace.as_deref();
+        let q = self.search_query.to_lowercase();
+        self.config_maps.iter().filter(move |item| {
+            ns.is_none_or(|n| item.namespace == n)
+                && (q.is_empty()
+                    || item.name.to_lowercase().contains(&q)
+                    || item.namespace.to_lowercase().contains(&q)
+                    || item.keys.iter().any(|k| k.to_lowercase().contains(&q)))
+        })
+    }
+    pub fn filtered_secrets(&self) -> impl Iterator<Item = &SecretSummary> {
+        let ns = self.selected_namespace.as_deref();
+        let q = self.search_query.to_lowercase();
+        self.secrets.iter().filter(move |item| {
+            ns.is_none_or(|n| item.namespace == n)
+                && (q.is_empty()
+                    || item.name.to_lowercase().contains(&q)
+                    || item.namespace.to_lowercase().contains(&q)
+                    || item.secret_type.to_lowercase().contains(&q))
+        })
+    }
+    pub fn filtered_stateful_sets(&self) -> impl Iterator<Item = &StatefulSetSummary> {
+        let ns = self.selected_namespace.as_deref();
+        let q = self.search_query.to_lowercase();
+        self.stateful_sets.iter().filter(move |item| {
+            ns.is_none_or(|n| item.namespace == n)
+                && (q.is_empty()
+                    || item.name.to_lowercase().contains(&q)
+                    || item.namespace.to_lowercase().contains(&q)
+                    || item.image.to_lowercase().contains(&q))
+        })
+    }
+    pub fn filtered_daemon_sets(&self) -> impl Iterator<Item = &DaemonSetSummary> {
+        let ns = self.selected_namespace.as_deref();
+        let q = self.search_query.to_lowercase();
+        self.daemon_sets.iter().filter(move |item| {
+            ns.is_none_or(|n| item.namespace == n)
+                && (q.is_empty()
+                    || item.name.to_lowercase().contains(&q)
+                    || item.namespace.to_lowercase().contains(&q)
+                    || item.image.to_lowercase().contains(&q))
+        })
+    }
+    pub fn filtered_jobs(&self) -> impl Iterator<Item = &JobSummary> {
+        let ns = self.selected_namespace.as_deref();
+        let q = self.search_query.to_lowercase();
+        self.jobs.iter().filter(move |item| {
+            ns.is_none_or(|n| item.namespace == n)
+                && (q.is_empty()
+                    || item.name.to_lowercase().contains(&q)
+                    || item.namespace.to_lowercase().contains(&q)
+                    || item.image.to_lowercase().contains(&q)
+                    || item
+                        .condition
+                        .as_ref()
+                        .is_some_and(|c| c.to_lowercase().contains(&q)))
+        })
+    }
+    pub fn filtered_cron_jobs(&self) -> impl Iterator<Item = &CronJobSummary> {
+        let ns = self.selected_namespace.as_deref();
+        let q = self.search_query.to_lowercase();
+        self.cron_jobs.iter().filter(move |item| {
+            ns.is_none_or(|n| item.namespace == n)
+                && (q.is_empty()
+                    || item.name.to_lowercase().contains(&q)
+                    || item.namespace.to_lowercase().contains(&q)
+                    || item.schedule.to_lowercase().contains(&q)
+                    || item.image.to_lowercase().contains(&q))
+        })
+    }
+    pub fn filtered_namespaces(&self) -> impl Iterator<Item = &NamespaceSummary> {
+        let q = self.search_query.to_lowercase();
+        self.namespaces
+            .iter()
+            .filter(move |item| q.is_empty() || item.name.to_lowercase().contains(&q))
+    }
+
     /// Filter nodes by search query (name, roles, version, OS, IP).
     ///
     /// Nodes are cluster-scoped, so the namespace filter does not apply.
@@ -1069,6 +2057,52 @@ impl AppState {
     }
 }
 
+/// Open the command palette with Ctrl+K (Cmd+K on macOS) and drive its
+/// keyboard selection. Attached both to the root preview and AppSpec fallback.
+pub(crate) fn global_key(st: &mut AppState, ev: &rune::KeyEvent, _tx: &mut rune::Tx) -> bool {
+    use rune::Key;
+    if st.palette_open {
+        match &ev.key {
+            Key::Escape => {
+                st.close_palette();
+                return true;
+            }
+            Key::Enter => {
+                st.run_palette();
+                return true;
+            }
+            Key::Up => {
+                st.move_palette(-1);
+                return true;
+            }
+            Key::Down => {
+                st.move_palette(1);
+                return true;
+            }
+            _ => return false,
+        }
+    }
+    if ev.is_command('k')
+        || (ev.mods.ctrl
+            && match &ev.key {
+                Key::Command(c) => c.eq_ignore_ascii_case(&'k'),
+                Key::Text(t) => t.eq_ignore_ascii_case("k"),
+                _ => false,
+            })
+    {
+        if st.deploy_dialog.is_some()
+            || st.manifest_editor.is_some()
+            || st.file_dialog.is_some()
+            || st.confirm_dialog.is_some()
+        {
+            return false;
+        }
+        st.open_palette();
+        return true;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1109,6 +2143,14 @@ mod tests {
         assert!(state.pod_detail.is_none());
 
         state.open_pod_detail("prod", "web-0");
+        state.apply(Update::PodDetail(Box::new(pod_detail("older"))));
+        state.apply(Update::PodDetailFailed {
+            namespace: "prod".into(),
+            name: "older".into(),
+            message: "old error".into(),
+        });
+        assert!(state.pod_detail_loading);
+        assert!(state.pod_detail_error.is_none());
         state.apply(Update::PodDetail(Box::new(pod_detail("web-0"))));
         assert_eq!(
             state.pod_detail.as_ref().map(|d| d.name.as_str()),
@@ -1119,6 +2161,198 @@ mod tests {
         state.apply(Update::Pods(Vec::new()));
         assert!(state.selected_pod_detail.is_none());
         assert!(state.pod_detail.is_none());
+    }
+
+    #[test]
+    fn terminal_screen_accepts_keyboard_input() {
+        use crate::ui::sessions::{Job, Target};
+        let mut state = test_state();
+        state.active_tab = NavTab::Connections;
+        let (_job, mut session) = Job::terminal(
+            Target {
+                namespace: "test".into(),
+                pod: "web".into(),
+            },
+            "app".into(),
+            "sh",
+        );
+        let (tx, mut rx) = tokio_mpsc::channel(10);
+        session.input = Some(tx);
+        state.tools.terminal = Some(session);
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::ui::views::root_view,
+            (1200.0, 850.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let (x, y) = rt.find("terminal-screen").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.1);
+        for key in [rune::Key::Text("pwd".into()), rune::Key::Enter] {
+            rt.key(rune::KeyEvent {
+                key,
+                mods: Default::default(),
+            });
+            rt.frame(0.1);
+        }
+        assert_eq!(rx.try_recv().unwrap(), "pwd");
+        assert_eq!(rx.try_recv().unwrap(), "\r");
+    }
+
+    #[test]
+    fn pod_row_opens_inspector_and_narrow_view_keeps_it_accessible() {
+        let (mut state, mut commands) = test_state_with_commands();
+        state.active_tab = NavTab::Pods;
+        state.apply(Update::Pods(vec![pod("web-0", "prod")]));
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::ui::views::root_view,
+            (1400.0, 900.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let (x, y) = rt
+            .find("pod-actions:prod:web-0")
+            .expect("visible row actions");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(rt.state.pod_menu.is_some());
+        assert!(rt.state.selected_pod_detail.is_none());
+        assert!(commands.try_recv().is_err());
+        rt.update(|st, _| st.pod_menu = None);
+        rt.frame(0.3);
+        let (x, y) = rt.find("pod-name:prod:web-0").expect("visible pod");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            UiEvent::LoadPodDetail { namespace, name } if namespace == "prod" && name == "web-0"
+        ));
+        assert!(rt.find("pod-inspector").is_some());
+
+        rt.set_viewport((730.0, 700.0), 1.0);
+        rt.frame(0.0);
+        rt.frame(0.3);
+        assert!(rt.find("pod-inspector").is_some());
+        assert!(rt.find("pod-name:prod:web-0").is_none());
+    }
+
+    #[test]
+    fn stalled_rollout_opens_the_exact_deployment_and_ignores_old_responses() {
+        let (mut state, mut commands) = test_state_with_commands();
+        state.deployments.push(DeploymentSummary {
+            namespace: "prod".into(),
+            name: "web".into(),
+            replicas: 1,
+            ready_replicas: 0,
+            available_replicas: 0,
+            updated_replicas: 1,
+            strategy: "RollingUpdate".into(),
+            image: "web:latest".into(),
+            age_secs: 30,
+            conditions: vec![crate::kube_client::deployments::DeploymentCondition {
+                condition_type: "Progressing".into(),
+                status: "False".into(),
+                reason: Some("ProgressDeadlineExceeded".into()),
+                message: None,
+            }],
+            labels: Default::default(),
+        });
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::ui::views::root_view,
+            (1400.0, 900.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let (x, y) = rt.find("stalled:prod:web").expect("Overview rollout link");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert_eq!(rt.state.active_tab, NavTab::Deployments);
+        let UiEvent::LoadDeploymentDetail {
+            request,
+            namespace,
+            name,
+        } = commands.try_recv().unwrap()
+        else {
+            panic!("expected a request for the stalled deployment");
+        };
+        assert_eq!((namespace.as_str(), name.as_str()), ("prod", "web"));
+        assert!(rt.find("deployment-inspector").is_some());
+
+        rt.update(|st, _| {
+            st.reload_deployment_detail();
+            st.apply(Update::DeploymentDetail {
+                request,
+                detail: Err(crate::error::Error::InvalidResource("old response".into())),
+            });
+        });
+        assert!(
+            rt.state
+                .deployment_inspector
+                .as_ref()
+                .unwrap()
+                .detail
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn context_picker_isolates_commands_and_resets_cluster_data() {
+        let (mut state, mut commands) = test_state_with_commands();
+        let kube = Arc::make_mut(&mut state.kube);
+        kube.context = Some("dev".into());
+        kube.contexts = vec!["dev".into(), "test".into()];
+        state.pods.push(pod("web", "prod"));
+        state.selected_namespace = Some("prod".into());
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::ui::views::root_view,
+            (1000.0, 720.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        for key in ["context-picker", "context:test"] {
+            let (x, y) = rt.find(key).expect("context control visible");
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.0);
+            rt.frame(0.5);
+        }
+        assert!(
+            matches!(commands.try_recv().unwrap(),UiEvent::SwitchContext(name) if name=="test")
+        );
+        rt.state.dispatch(UiEvent::RefreshAll);
+        assert!(commands.try_recv().is_err());
+        rt.state.apply(Update::SwitchFailed("offline".into()));
+        assert_eq!(rt.state.pods.len(), 1);
+        assert!(rt.state.switching_to.is_none());
+        rt.state.switch_context("test");
+        let (mut next, mut next_commands) = test_state_with_commands();
+        Arc::make_mut(&mut next.kube).context = Some("test".into());
+        rt.state.apply(Update::Connected(Box::new(
+            super::super::bridge::Connection {
+                backend: Arc::new(super::super::bridge::Backend {
+                    kube: next.kube,
+                    metrics: next.metrics,
+                    alerts: next.alerts,
+                    config: AppConfig::default(),
+                }),
+                commands: next.cmd_tx,
+                updates: next.updates,
+            },
+        )));
+        assert!(commands.is_closed());
+        assert!(rt.state.pods.is_empty());
+        assert!(rt.state.selected_namespace.is_none());
+        assert_eq!(rt.state.kube.context.as_deref(), Some("test"));
+        rt.state.dispatch(UiEvent::RefreshAll);
+        assert!(matches!(next_commands.try_recv(), Ok(UiEvent::RefreshAll)));
     }
 
     fn test_state() -> AppState {
@@ -1181,15 +2415,267 @@ mod tests {
     }
 
     #[test]
-    fn manifest_error_reopens_editor_with_text() {
+    fn editor_only_requests_preview_before_confirmation() {
+        let (mut state, mut commands) = test_state_with_commands();
+        let mut dialog = DeployDialogState::new("prod");
+        let draft = "kind: Deployment\n# città\nspec:\n  replicas: 2";
+        dialog.yaml_text = TextEdit::new(draft);
+        state.deploy_dialog = Some(dialog);
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::ui::views::root_view,
+            (800.0, 600.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.3);
+        assert!(rt.find("confirm-apply").is_none());
+        let (x, y) = rt.find("dry-run").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(
+            matches!(commands.try_recv().unwrap(), UiEvent::PreviewManifest{namespace,yaml} if namespace=="prod" && yaml==draft)
+        );
+        assert!(commands.try_recv().is_err());
+        rt.update(|st, _| st.apply(Update::ManifestResult(Err("invalid".into()))));
+        rt.frame(0.3);
+        assert!(rt.find("confirm-apply").is_none());
+        assert_eq!(
+            rt.state.deploy_dialog.as_ref().unwrap().yaml_text.text,
+            draft
+        );
+    }
+
+    #[test]
+    fn long_manifest_scrolls_without_moving_actions() {
         let mut state = test_state();
-        state.apply(Update::ManifestError {
-            namespace: "prod".to_string(),
-            yaml: "kind: Deployment".to_string(),
-            message: "invalid manifest".to_string(),
+        state.edit_manifest(EditableKind::ConfigMap, "prod", "app");
+        state.apply(Update::ManifestForEdit {
+            request: state.manifest_request,
+            result: Ok(Snapshot {
+                yaml: "# long manifest\n".repeat(150),
+                version: "42".into(),
+            }),
         });
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::ui::views::root_view,
+            (800.0, 600.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        // Let the editor's opening transition settle before measuring the controls.
+        for _ in 0..60 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (x, y) = rt.find("yaml-viewport").unwrap();
+        let action = rt.find("dry-run").unwrap();
+        let (before, _) = rt.presented("manifest-yaml").unwrap();
+        rt.wheel(x, y, -150.0);
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (after, _) = rt.presented("manifest-yaml").unwrap();
+        assert!(after[1] < before[1], "{before:?} -> {after:?}");
+        assert_eq!(rt.find("dry-run").unwrap(), action);
+    }
+
+    #[test]
+    fn create_manifest_editor_previews_and_applies_after_confirmation() {
+        let (mut state, mut commands) = test_state_with_commands();
+        state.create_manifest(EditableKind::ConfigMap, "prod");
+        let editor = state.manifest_editor.as_ref().expect("create editor");
+        assert!(editor.creating && !editor.loading && editor.original.is_none());
+        assert!(editor.yaml_text.text.contains("kind: ConfigMap"));
+        let request = state.manifest_request;
+        assert!(commands.try_recv().is_err());
+
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::ui::views::root_view,
+            (800.0, 600.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.3);
+        assert!(rt.find("manifest-yaml").is_some());
+        assert!(rt.find("confirm-apply").is_none());
+
+        let (x, y) = rt.find("dry-run").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            UiEvent::PreviewManifestCreate { request: r, kind: EditableKind::ConfigMap, namespace, yaml }
+                if r == request && namespace == "prod" && yaml.contains("kind: ConfigMap")
+        ));
+
+        rt.update(|st, _| {
+            st.apply(Update::ManifestEditResult {
+                request,
+                result: Ok(ManifestEditPreview::for_create_test(
+                    EditableKind::ConfigMap,
+                    "prod",
+                    "app",
+                    "--- new\n+++ dry-run\n+kind: ConfigMap\n",
+                )),
+            })
+        });
+        rt.frame(0.3);
+        let (x, y) = rt.find("confirm-apply").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            UiEvent::ApplyManifestEdit { request: r, preview }
+                if r == request && preview.creating && preview.name == "app"
+        ));
+
+        rt.update(|st, _| st.apply(Update::ManifestEditApplied { request }));
+        rt.frame(0.3);
+        assert!(rt.state.manifest_editor.is_none());
+    }
+
+    #[test]
+    fn resource_tables_create_edit_and_confirm_delete() {
+        let (mut state, mut commands) = test_state_with_commands();
+        state.active_tab = NavTab::ConfigMaps;
+        state.selected_namespace = Some("prod".into());
+        state.config_maps = vec![cmap("app", "prod", &["A"])];
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::ui::views::root_view,
+            (1400.0, 900.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.3);
+        assert!(rt.find("edit-ConfigMap:prod/app").is_some());
+        assert!(rt.find("delete-ConfigMap:prod/app").is_some());
+
+        let (x, y) = rt.find("create-ConfigMap").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.3);
+        let editor = rt.state.manifest_editor.as_ref().expect("create editor");
+        assert!(editor.creating && editor.kind == EditableKind::ConfigMap);
+        assert_eq!(editor.namespace, "prod");
+        rt.update(|st, _| st.manifest_editor = None);
+        rt.frame(0.3);
+
+        let (x, y) = rt.find("delete-ConfigMap:prod/app").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.3);
+        assert!(matches!(
+            rt.state.confirm_dialog.as_ref().map(|d| &d.action),
+            Some(ConfirmAction::DeleteResource {
+                kind: EditableKind::ConfigMap,
+                namespace,
+                name
+            }) if namespace == "prod" && name == "app"
+        ));
+        let (x, y) = rt.find("confirm-action").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            UiEvent::DeleteResource { kind: EditableKind::ConfigMap, namespace, name }
+                if namespace == "prod" && name == "app"
+        ));
+        assert!(rt.state.confirm_dialog.is_none());
+    }
+
+    #[test]
+    fn existing_manifest_requires_review_and_ignores_stale_loads() {
+        let (mut state, mut commands) = test_state_with_commands();
+        state.edit_manifest(EditableKind::Pod, "prod", "old");
+        let UiEvent::LoadManifestForEdit { request: old, .. } = commands.try_recv().unwrap() else {
+            panic!()
+        };
+        state.manifest_editor = None;
+        state.edit_manifest(EditableKind::Service, "prod", "web");
+        let UiEvent::LoadManifestForEdit { request, .. } = commands.try_recv().unwrap() else {
+            panic!()
+        };
+        state.apply(Update::ManifestForEdit {
+            request: old,
+            result: Err("stale".into()),
+        });
+        assert!(state.manifest_editor.as_ref().unwrap().loading);
+        let draft = "kind: Service\n# keep this comment";
+        state.apply(Update::ManifestForEdit {
+            request,
+            result: Ok(Snapshot {
+                yaml: draft.into(),
+                version: "42".into(),
+            }),
+        });
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::ui::views::root_view,
+            (800.0, 600.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.3);
+        assert!(rt.find("confirm-apply").is_none());
+        let click = |rt: &mut rune::Runtime<AppState>, key: &str| {
+            let (x, y) = rt.find(key).unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.0);
+        };
+        click(&mut rt, "dry-run");
+        assert!(
+            matches!(commands.try_recv(),Ok(UiEvent::PreviewManifestEdit { original, yaml, .. }) if original.version == "42" && yaml == draft)
+        );
+        assert!(commands.try_recv().is_err());
+        rt.update(|st, _| {
+            st.apply(Update::ManifestEditResult {
+                request,
+                result: Ok(ManifestEditPreview::for_test(
+                    EditableKind::Service,
+                    "prod",
+                    "web",
+                    "+  port: 80",
+                )),
+            })
+        });
+        rt.frame(0.3);
+        click(&mut rt, "confirm-apply");
+        assert!(
+            matches!(commands.try_recv(),Ok(UiEvent::ApplyManifestEdit{request:r,..}) if r == request)
+        );
+        rt.update(|st, _| {
+            st.apply(Update::ManifestEditResult {
+                request,
+                result: Err("conflict".into()),
+            })
+        });
+        rt.frame(0.3);
+        let editor = rt.state.manifest_editor.as_ref().unwrap();
+        assert_eq!(editor.yaml_text.text, draft);
+        assert_eq!(editor.error.as_deref(), Some("conflict"));
+        assert!(rt.find("confirm-apply").is_none());
+        assert!(rt.find("dry-run").is_some());
+    }
+
+    #[test]
+    fn manifest_error_keeps_draft_for_correction() {
+        let mut state = test_state();
+        let mut dialog = DeployDialogState::new("prod");
+        dialog.yaml_text = TextEdit::new("kind: Deployment");
+        dialog.busy = true;
+        state.deploy_dialog = Some(dialog);
+        state.apply(Update::ManifestResult(Err("invalid manifest".into())));
 
         let dialog = state.deploy_dialog.expect("editor reopens on failure");
+        assert!(!dialog.busy && dialog.preview.is_none());
         assert_eq!(dialog.target_namespace, "prod");
         assert_eq!(dialog.yaml_text.text, "kind: Deployment");
         assert_eq!(dialog.error.as_deref(), Some("invalid manifest"));
@@ -1299,6 +2785,7 @@ mod tests {
                 event_type: EventType::Normal,
                 reason: "Scheduled".to_string(),
                 object: "Pod/web-1".to_string(),
+                object_uid: None,
                 message: "Successfully assigned default/web-1".to_string(),
                 source: "default-scheduler".to_string(),
                 count: 1,
@@ -1310,6 +2797,7 @@ mod tests {
                 event_type: EventType::Warning,
                 reason: "BackOff".to_string(),
                 object: "Pod/web-2".to_string(),
+                object_uid: None,
                 message: "Back-off restarting failed container".to_string(),
                 source: "kubelet".to_string(),
                 count: 3,
@@ -1321,6 +2809,7 @@ mod tests {
                 event_type: EventType::Warning,
                 reason: "FailedMount".to_string(),
                 object: "Pod/coredns".to_string(),
+                object_uid: None,
                 message: "MountVolume.SetUp failed".to_string(),
                 source: "kubelet".to_string(),
                 count: 2,
@@ -1558,6 +3047,195 @@ mod tests {
 
         state.toggle_previous_logs();
         assert!(!state.log_previous);
+    }
+
+    #[test]
+    fn logs_search_pause_resume_and_caps_the_buffer() {
+        use crate::kube_client::logs::LogLevel;
+
+        let line = |text: &str| LogLine {
+            container: "app".into(),
+            line: text.into(),
+            level: LogLevel::Info,
+        };
+        let mut state = test_state();
+        state.apply(Update::LogLines(vec![
+            line("starting server"),
+            line("db error: timeout"),
+            line("retrying"),
+        ]));
+
+        state.log_search_query = "ERROR".into();
+        assert_eq!(state.log_match_count(), 1);
+        assert_eq!(state.log_text(), "db error: timeout");
+        state.log_search_query.clear();
+
+        state.toggle_log_pause();
+        assert!(state.log_paused);
+        state.apply(Update::LogLines(vec![
+            line("paused one"),
+            line("paused two"),
+        ]));
+        assert_eq!(state.log_lines.len(), 3);
+        assert_eq!(state.log_paused_lines.len(), 2);
+        assert!(!state.log_text().contains("paused"));
+
+        state.toggle_log_pause();
+        assert!(!state.log_paused);
+        assert!(state.log_paused_lines.is_empty());
+        assert_eq!(state.log_lines.len(), 5);
+        assert_eq!(state.log_lines[3].line, "paused one");
+
+        // Both the visible buffer and the paused buffer stay bounded.
+        state.toggle_log_pause();
+        state.apply(Update::LogLines(
+            (0..5_010).map(|i| line(&format!("line {i}"))).collect(),
+        ));
+        assert_eq!(state.log_paused_lines.len(), 5_000);
+        assert_eq!(state.log_paused_lines[0].line, "line 10");
+        state.resume_logs();
+        assert_eq!(state.log_lines.len(), 5_000);
+        assert_eq!(state.log_lines.last().unwrap().line, "line 5009");
+
+        state.clear_logs();
+        assert!(state.log_lines.is_empty());
+        assert!(!state.log_paused);
+    }
+
+    #[test]
+    fn logs_export_writes_filtered_text_and_validates_path() {
+        use crate::kube_client::logs::LogLevel;
+
+        let line = |text: &str| LogLine {
+            container: "app".into(),
+            line: text.into(),
+            level: LogLevel::Info,
+        };
+        let mut state = test_state();
+        state.selected_pod = Some("prod/web-0".into());
+        state.log_container = Some("app".into());
+        assert!(!state.save_log_export() || state.log_export_error.is_some());
+
+        state.log_lines = vec![line("ok"), line("error one"), line("error two")];
+        state.log_search_query = "error".into();
+        state.open_log_export();
+        assert!(state.log_export_open);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pod.log");
+        state.log_export_path = TextEdit::new("   ");
+        assert!(!state.save_log_export());
+        assert!(state.log_export_error.is_some());
+
+        state.log_export_path = TextEdit::new(path.to_string_lossy().into_owned());
+        assert!(state.save_log_export());
+        assert!(!state.log_export_open);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "error one\nerror two\n"
+        );
+
+        // Exporting when the current filter hides everything writes an empty file.
+        state.log_search_query = "missing".into();
+        state.open_log_export();
+        state.log_export_path = TextEdit::new(path.to_string_lossy().into_owned());
+        assert!(state.save_log_export());
+        assert!(std::fs::read_to_string(&path).unwrap().is_empty());
+    }
+
+    #[test]
+    fn logs_view_filters_and_opens_export_form() {
+        use crate::kube_client::logs::LogLevel;
+
+        let mut state = test_state();
+        state.active_tab = NavTab::Logs;
+        state.selected_pod = Some("prod/web-0".into());
+        state.log_streaming = true;
+        state.log_lines = vec![
+            LogLine {
+                container: "app".into(),
+                line: "server started".into(),
+                level: LogLevel::Info,
+            },
+            LogLine {
+                container: "app".into(),
+                line: "database error".into(),
+                level: LogLevel::Error,
+            },
+        ];
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::ui::views::root_view,
+            (1400.0, 900.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        for key in [
+            "logs-pause",
+            "logs-copy",
+            "logs-export",
+            "logs-stop",
+            "logs-search",
+        ] {
+            assert!(rt.find(key).is_some(), "missing {key}");
+        }
+        let (x, y) = rt.find("logs-search").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        for ch in "error".chars() {
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Text(ch.to_string()),
+                mods: Default::default(),
+            });
+        }
+        rt.frame(0.0);
+        assert_eq!(rt.state.log_search_query, "error");
+        assert_eq!(rt.state.log_match_count(), 1);
+
+        let (x, y) = rt.find("logs-pause").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(rt.state.log_paused);
+        assert!(rt.find("logs-export").is_some());
+        let (x, y) = rt.find("logs-export").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(rt.state.log_export_open);
+        assert!(rt.find("logs-export-save").is_some());
+        let (x, y) = rt.find("logs-export-cancel").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(!rt.state.log_export_open);
+    }
+
+    #[test]
+    fn overview_renders_workload_distribution_cards() {
+        let mut state = test_state();
+        state.active_tab = NavTab::Overview;
+        state.pods = vec![pod("web-0", "prod"), pod("api-0", "prod")];
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::ui::views::root_view,
+            (1400.0, 900.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.find("overview-pod-distribution").is_some());
+        assert!(rt.find("overview-workload-readiness").is_some());
+        // Cards stack their children vertically instead of overflowing sideways.
+        let (distribution, _) = rt.presented("overview-pod-distribution").unwrap();
+        assert!(
+            distribution[3] > 100.0,
+            "pod distribution card should be taller than one row: {distribution:?}"
+        );
+        let (readiness, _) = rt.presented("overview-workload-readiness").unwrap();
+        assert!(
+            readiness[3] > 80.0,
+            "workload readiness card should be taller than one row: {readiness:?}"
+        );
     }
 
     #[test]
@@ -1852,5 +3530,606 @@ mod tests {
         state.apply(Update::GatewayApiSupported(false));
         assert!(!state.gateway_api);
         assert_eq!(state.active_tab, NavTab::Overview);
+    }
+
+    fn cmap(name: &str, ns: &str, keys: &[&str]) -> ConfigMapSummary {
+        ConfigMapSummary {
+            name: name.into(),
+            namespace: ns.into(),
+            keys: keys.iter().map(|k| k.to_string()).collect(),
+            data_count: keys.len(),
+            binary_count: 0,
+            immutable: false,
+            age_secs: 30,
+        }
+    }
+    fn secret(name: &str, ns: &str, kind: &str) -> SecretSummary {
+        SecretSummary {
+            name: name.into(),
+            namespace: ns.into(),
+            secret_type: kind.into(),
+            keys: vec!["token".into()],
+            size: 10,
+            immutable: false,
+            age_secs: 30,
+        }
+    }
+    fn node(name: &str) -> NodeSummary {
+        NodeSummary {
+            name: name.into(),
+            status: crate::kube_client::nodes::NodeStatus::Ready,
+            roles: vec!["worker".into()],
+            version: "v1.35.0".into(),
+            os: "Linux".into(),
+            arch: "amd64".into(),
+            cpu_capacity: "4".into(),
+            memory_capacity: "16777216Ki".into(),
+            pod_capacity: "110".into(),
+            conditions: Vec::new(),
+            age_secs: 80,
+            internal_ip: Some("10.0.0.2".into()),
+            external_ip: None,
+        }
+    }
+    fn svc(name: &str, ns: &str) -> ServiceSummary {
+        ServiceSummary {
+            name: name.into(),
+            namespace: ns.into(),
+            service_type: "ClusterIP".into(),
+            cluster_ip: Some("10.96.0.10".into()),
+            external_ip: None,
+            ports: Vec::new(),
+            selector: Default::default(),
+            age_secs: 80,
+        }
+    }
+    fn ns_summary(name: &str) -> NamespaceSummary {
+        NamespaceSummary {
+            name: name.into(),
+            status: "Active".into(),
+            age_secs: 80,
+        }
+    }
+
+    #[test]
+    fn new_resource_filters_respect_namespace_query_and_keys() {
+        let mut state = test_state();
+        state.config_maps = vec![
+            cmap("web-config", "prod", &["APP_ENV"]),
+            cmap("other", "dev", &["x"]),
+        ];
+        state.secrets = vec![
+            secret("tls-cert", "prod", "kubernetes.io/tls"),
+            secret("generic", "prod", "Opaque"),
+        ];
+        state.stateful_sets = vec![
+            StatefulSetSummary {
+                name: "db".into(),
+                namespace: "prod".into(),
+                replicas: 3,
+                ready_replicas: 3,
+                updated_replicas: 3,
+                available_replicas: 3,
+                image: "postgres:17".into(),
+                service_name: Some("db".into()),
+                age_secs: 10,
+            },
+            StatefulSetSummary {
+                name: "cache".into(),
+                namespace: "dev".into(),
+                replicas: 1,
+                ready_replicas: 1,
+                updated_replicas: 1,
+                available_replicas: 1,
+                image: "redis:7".into(),
+                service_name: None,
+                age_secs: 10,
+            },
+        ];
+        state.daemon_sets = vec![
+            DaemonSetSummary {
+                name: "node-agent".into(),
+                namespace: "prod".into(),
+                desired: 4,
+                ready: 4,
+                available: 4,
+                updated: 4,
+                misscheduled: 0,
+                image: "agent:1".into(),
+                age_secs: 10,
+            },
+            DaemonSetSummary {
+                name: "proxy".into(),
+                namespace: "dev".into(),
+                desired: 1,
+                ready: 1,
+                available: 1,
+                updated: 1,
+                misscheduled: 0,
+                image: "proxy:1".into(),
+                age_secs: 10,
+            },
+        ];
+        state.jobs = vec![
+            JobSummary {
+                name: "migrate".into(),
+                namespace: "prod".into(),
+                active: 0,
+                succeeded: 1,
+                failed: 0,
+                completions: 1,
+                parallelism: 1,
+                image: "app:1".into(),
+                condition: Some("Complete".into()),
+                age_secs: 10,
+            },
+            JobSummary {
+                name: "failed-job".into(),
+                namespace: "prod".into(),
+                active: 0,
+                succeeded: 0,
+                failed: 1,
+                completions: 3,
+                parallelism: 1,
+                image: "app:1".into(),
+                condition: Some("Failed".into()),
+                age_secs: 10,
+            },
+        ];
+        state.cron_jobs = vec![
+            CronJobSummary {
+                name: "backup".into(),
+                namespace: "prod".into(),
+                schedule: "0 2 * * *".into(),
+                suspend: false,
+                active: 0,
+                last_schedule: Some("2026-01-01T02:00:00Z".into()),
+                image: "backup:1".into(),
+                age_secs: 10,
+            },
+            CronJobSummary {
+                name: "report".into(),
+                namespace: "dev".into(),
+                schedule: "30 * * * *".into(),
+                suspend: false,
+                active: 1,
+                last_schedule: None,
+                image: "report:1".into(),
+                age_secs: 10,
+            },
+        ];
+
+        state.selected_namespace = Some("prod".into());
+        assert_eq!(state.filtered_config_maps().count(), 1);
+        assert_eq!(state.filtered_secrets().count(), 2);
+        assert_eq!(state.filtered_stateful_sets().count(), 1);
+        assert_eq!(state.filtered_daemon_sets().count(), 1);
+        assert_eq!(state.filtered_jobs().count(), 2);
+        assert_eq!(state.filtered_cron_jobs().count(), 1);
+
+        state.selected_namespace = None;
+        state.search_query = "APP_ENV".into();
+        assert_eq!(
+            state
+                .filtered_config_maps()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            ["web-config"]
+        );
+        state.search_query = "TLS".into();
+        assert_eq!(
+            state
+                .filtered_secrets()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            ["tls-cert"]
+        );
+        state.search_query = "redis".into();
+        assert_eq!(
+            state
+                .filtered_stateful_sets()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            ["cache"]
+        );
+        state.search_query = "agent".into();
+        assert_eq!(
+            state
+                .filtered_daemon_sets()
+                .map(|d| d.name.as_str())
+                .collect::<Vec<_>>(),
+            ["node-agent"]
+        );
+        state.search_query = "failed".into();
+        assert_eq!(
+            state
+                .filtered_jobs()
+                .map(|j| j.name.as_str())
+                .collect::<Vec<_>>(),
+            ["failed-job"]
+        );
+        state.search_query = "30 *".into();
+        assert_eq!(
+            state
+                .filtered_cron_jobs()
+                .map(|j| j.name.as_str())
+                .collect::<Vec<_>>(),
+            ["report"]
+        );
+
+        state.search_query = String::new();
+        state.namespaces = vec![ns_summary("prod"), ns_summary("dev")];
+        state.search_query = "pro".into();
+        assert_eq!(
+            state
+                .filtered_namespaces()
+                .map(|n| n.name.as_str())
+                .collect::<Vec<_>>(),
+            ["prod"]
+        );
+    }
+
+    #[test]
+    fn node_service_and_namespace_inspectors_ignore_stale_responses() {
+        let (mut state, mut commands) = test_state_with_commands();
+        state.apply(Update::Nodes(vec![node("worker-1")]));
+        state.apply(Update::Services(vec![svc("api", "prod")]));
+        state.apply(Update::Namespaces(vec![ns_summary("prod")]));
+
+        let ns_detail = NamespaceDetail {
+            summary: ns_summary("prod"),
+            uid: Some("ns-uid".into()),
+            labels: Default::default(),
+            annotations: Default::default(),
+            conditions: Vec::new(),
+            yaml: "kind: Namespace".into(),
+        };
+        state.open_namespace_detail("prod");
+        let UiEvent::LoadNamespaceDetail { request, name } = commands.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(name, "prod");
+        state.reload_namespace_detail();
+        let UiEvent::LoadNamespaceDetail { request: newer, .. } = commands.try_recv().unwrap()
+        else {
+            panic!()
+        };
+        state.apply(Update::NamespaceDetail {
+            request,
+            detail: Ok(Box::new(ns_detail.clone())),
+        });
+        assert!(state.namespace_inspector.as_ref().unwrap().detail.is_none());
+        state.apply(Update::NamespaceDetail {
+            request: newer,
+            detail: Ok(Box::new(ns_detail)),
+        });
+        assert!(state.namespace_inspector.as_ref().unwrap().detail.is_some());
+        state.apply(Update::Namespaces(vec![]));
+        assert!(state.namespace_inspector.is_none());
+
+        let svc_detail = ServiceDetail {
+            summary: svc("api", "prod"),
+            uid: Some("svc-uid".into()),
+            labels: Default::default(),
+            annotations: Default::default(),
+            yaml: "kind: Service".into(),
+        };
+        state.open_service_detail("prod", "api");
+        let UiEvent::LoadServiceDetail {
+            request,
+            namespace,
+            name,
+        } = commands.try_recv().unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!((namespace.as_str(), name.as_str()), ("prod", "api"));
+        state.apply(Update::ServiceDetail {
+            request: request + 1,
+            detail: Ok(Box::new(svc_detail.clone())),
+        });
+        assert!(state.service_inspector.as_ref().unwrap().detail.is_none());
+        state.apply(Update::ServiceDetail {
+            request,
+            detail: Ok(Box::new(svc_detail)),
+        });
+        assert!(state.service_inspector.as_ref().unwrap().detail.is_some());
+        // Changing namespace closes the service inspector with the old filter.
+        state.select_namespace(Some("dev".into()));
+        assert!(state.service_inspector.is_none());
+
+        let node_detail = NodeDetail {
+            summary: node("worker-1"),
+            uid: Some("node-uid".into()),
+            allocatable: vec![("memory".into(), "15360Mi".into())],
+            taints: Vec::new(),
+            labels: Default::default(),
+            annotations: Default::default(),
+            yaml: "kind: Node".into(),
+        };
+        state.open_node_detail("worker-1");
+        let UiEvent::LoadNodeDetail { request, name } = commands.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(name, "worker-1");
+        state.apply(Update::NodeDetail {
+            request,
+            detail: Ok(Box::new(node_detail)),
+        });
+        assert!(state.node_inspector.as_ref().unwrap().detail.is_some());
+        state.apply(Update::Nodes(vec![]));
+        assert!(state.node_inspector.is_none());
+    }
+
+    #[test]
+    fn ctrl_k_palette_filters_navigates_and_runs_actions() {
+        let mut state = test_state();
+        state.active_tab = NavTab::Overview;
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::ui::views::root_view,
+            (1400.0, 900.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.on_key = Some(global_key);
+        rt.frame(0.0);
+        let ctrl = rune::Mods {
+            ctrl: true,
+            ..Default::default()
+        };
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Command('k'),
+            mods: ctrl,
+        });
+        rt.frame(0.0);
+        assert!(rt.state.palette_open);
+        assert!(rt.find("palette-query").is_some());
+        for ch in "nodes".chars() {
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Text(ch.to_string()),
+                mods: Default::default(),
+            });
+        }
+        rt.frame(0.0);
+        assert_eq!(rt.state.palette_query.text, "nodes");
+        let entries = rt.state.palette_entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].action, PaletteAction::Navigate(NavTab::Nodes));
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: Default::default(),
+        });
+        rt.frame(0.0);
+        assert!(!rt.state.palette_open);
+        assert_eq!(rt.state.active_tab, NavTab::Nodes);
+
+        // Reopen, filter an action and run it from the keyboard.
+        let initial_dark = rt.state.dark;
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Command('k'),
+            mods: ctrl,
+        });
+        rt.frame(0.0);
+        for ch in "toggle".chars() {
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Text(ch.to_string()),
+                mods: Default::default(),
+            });
+        }
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: Default::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.dark, !initial_dark);
+        assert!(!rt.state.palette_open);
+
+        // Escape cancels without changing the active tab.
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Command('k'),
+            mods: ctrl,
+        });
+        rt.frame(0.0);
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: Default::default(),
+        });
+        rt.frame(0.0);
+        assert!(!rt.state.palette_open);
+        assert_eq!(rt.state.active_tab, NavTab::Nodes);
+    }
+
+    #[test]
+    fn resource_tabs_and_inspector_rows_are_rendered() {
+        let (mut state, mut commands) = test_state_with_commands();
+        state.active_tab = NavTab::StatefulSets;
+        state.stateful_sets = vec![StatefulSetSummary {
+            name: "db".into(),
+            namespace: "prod".into(),
+            replicas: 1,
+            ready_replicas: 1,
+            updated_replicas: 1,
+            available_replicas: 1,
+            image: "postgres:17".into(),
+            service_name: Some("db".into()),
+            age_secs: 10,
+        }];
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::ui::views::root_view,
+            (1400.0, 900.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.find("configmap:prod:missing").is_none());
+        rt.update(|st, _| {
+            st.active_tab = NavTab::Nodes;
+            st.apply(Update::Nodes(vec![node("worker-1")]));
+        });
+        rt.frame(0.0);
+        let (x, y) = rt.find("node:worker-1").expect("node name is a link");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(
+            matches!(commands.try_recv().unwrap(), UiEvent::LoadNodeDetail { name, .. } if name == "worker-1")
+        );
+        assert!(rt.find("node-inspector").is_some());
+
+        rt.set_viewport((730.0, 700.0), 1.0);
+        rt.frame(0.0);
+        rt.frame(0.3);
+        assert!(rt.find("node-inspector").is_some());
+        assert!(rt.find("node:worker-1").is_none());
+
+        rt.update(|st, _| {
+            st.node_inspector = None;
+            st.active_tab = NavTab::Namespaces;
+            st.apply(Update::Namespaces(vec![ns_summary("prod")]));
+            st.apply(Update::Pods(Vec::new()));
+        });
+        rt.set_viewport((1400.0, 900.0), 1.0);
+        rt.frame(0.0);
+        let (x, y) = rt.find("namespace:prod").expect("namespace is a link");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(
+            matches!(commands.try_recv().unwrap(), UiEvent::LoadNamespaceDetail { name, .. } if name == "prod")
+        );
+        assert!(rt.find("namespace-inspector").is_some());
+    }
+    #[test]
+    fn deploy_dialog_loads_manifest_file_and_keeps_draft_on_error() {
+        let mut dialog = DeployDialogState::new("prod");
+        dialog.yaml_text = TextEdit::new("kind: Deployment\n");
+        assert!(!dialog.load_manifest_file());
+        assert!(dialog.error.is_some());
+        assert_eq!(dialog.yaml_text.text, "kind: Deployment\n");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("deploy.yaml");
+        let content = "\u{feff}apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\n";
+        std::fs::write(&path, content).unwrap();
+        dialog.manifest_path = TextEdit::new(path.to_string_lossy());
+        assert!(dialog.load_manifest_file());
+        assert_eq!(
+            dialog.yaml_text.text,
+            content.trim_start_matches('\u{feff}')
+        );
+        assert!(dialog.file_note.as_deref().unwrap().contains("deploy.yaml"));
+        assert!(dialog.error.is_none() && dialog.preview.is_none());
+
+        let draft = dialog.yaml_text.text.clone();
+        dialog.manifest_path = TextEdit::new(dir.path().join("missing.yaml").to_string_lossy());
+        assert!(!dialog.load_manifest_file());
+        assert_eq!(dialog.yaml_text.text, draft);
+        assert!(dialog.error.is_some());
+
+        let big = dir.path().join("big.yaml");
+        std::fs::write(&big, vec![b'a'; (DEPLOY_FILE_LIMIT + 1) as usize]).unwrap();
+        dialog.manifest_path = TextEdit::new(big.to_string_lossy());
+        assert!(!dialog.load_manifest_file());
+        assert_eq!(dialog.yaml_text.text, draft);
+        assert!(
+            dialog
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("larger than 2 MiB")
+        );
+    }
+
+    #[test]
+    fn deploy_editor_loads_a_file_before_dry_run() {
+        let (mut state, mut commands) = test_state_with_commands();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("deployment.yaml");
+        let content = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\n";
+        std::fs::write(&path, content).unwrap();
+        let mut dialog = DeployDialogState::new("prod");
+        dialog.manifest_path = TextEdit::new(path.to_string_lossy());
+        state.deploy_dialog = Some(dialog);
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::ui::views::root_view,
+            (900.0, 700.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.3);
+        assert!(rt.find("deploy-file-path").is_some());
+        let (x, y) = rt.find("load-deploy-file").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        rt.frame(0.3);
+        assert_eq!(
+            rt.state.deploy_dialog.as_ref().unwrap().yaml_text.text,
+            content
+        );
+        let (x, y) = rt.find("dry-run").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            UiEvent::PreviewManifest { namespace, yaml } if namespace == "prod" && yaml == content
+        ));
+    }
+    #[test]
+    fn deploy_editor_file_picker_loads_chosen_manifest() {
+        let (mut state, _commands) = test_state_with_commands();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("picked.yaml");
+        let content = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: picked\n";
+        std::fs::write(&path, content).unwrap();
+        state.deploy_dialog = Some(DeployDialogState::new("prod"));
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::ui::views::root_view,
+            (900.0, 700.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.3);
+        let (x, y) = rt.find("browse-deploy-file").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        let (kind, options) = rt.file_dialog().expect("picker opens");
+        assert_eq!(kind, rune::FileDialogKind::Open);
+        assert_eq!(options.title, "Select Deployment manifest");
+        assert_eq!(
+            options.filters,
+            vec![(
+                "Kubernetes manifests".to_owned(),
+                vec!["yaml".to_owned(), "yml".to_owned(), "json".to_owned()]
+            )]
+        );
+        rt.resolve_file_dialog(None).unwrap();
+        rt.frame(0.0);
+        assert!(
+            rt.state
+                .deploy_dialog
+                .as_ref()
+                .unwrap()
+                .yaml_text
+                .text
+                .is_empty()
+        );
+
+        rt.frame(0.3);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(rt.file_dialog().is_some());
+        rt.resolve_file_dialog(Some(path.clone())).unwrap();
+        rt.frame(0.0);
+        let dialog = rt.state.deploy_dialog.as_ref().unwrap();
+        assert_eq!(dialog.manifest_path.text, path.to_string_lossy());
+        assert_eq!(dialog.yaml_text.text, content);
+        assert!(dialog.file_note.as_deref().unwrap().contains("picked.yaml"));
+        assert!(dialog.error.is_none());
     }
 }

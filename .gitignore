@@ -1,3 +1,6 @@
 /target
 oc.sh
 agy.sh
+.agents/
+AGENTS.md
+.keep-the-why

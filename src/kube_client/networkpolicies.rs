@@ -226,7 +226,7 @@ impl KubeClient {
     }
 }
 
-fn network_policy_to_summary(policy: NetworkPolicy) -> NetworkPolicySummary {
+pub(crate) fn network_policy_to_summary(policy: NetworkPolicy) -> NetworkPolicySummary {
     let name = policy.name_any();
     let namespace = policy.namespace().unwrap_or_default();
     let age_secs = super::age_secs(&policy);

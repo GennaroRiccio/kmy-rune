@@ -111,7 +111,11 @@ impl KubeClient {
 
         tokio::spawn(async move {
             let mut lines = stream.lines();
-            while let Some(result) = lines.next().await {
+            loop {
+                let result = tokio::select! {
+                    _ = tx.closed() => return,
+                    line = lines.next() => match line { Some(line) => line, None => return },
+                };
                 match result {
                     Ok(line) => {
                         let level = LogLine::detect_level(&line);

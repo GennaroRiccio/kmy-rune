@@ -67,7 +67,7 @@ impl KubeClient {
     }
 }
 
-fn pv_to_summary(pv: PersistentVolume) -> PvSummary {
+pub(crate) fn pv_to_summary(pv: PersistentVolume) -> PvSummary {
     let name = pv.name_any();
     let spec = pv.spec.as_ref();
     let status = pv.status.as_ref();
@@ -123,7 +123,7 @@ fn pv_to_summary(pv: PersistentVolume) -> PvSummary {
     }
 }
 
-fn pvc_to_summary(pvc: PersistentVolumeClaim) -> PvcSummary {
+pub(crate) fn pvc_to_summary(pvc: PersistentVolumeClaim) -> PvcSummary {
     let name = pvc.name_any();
     let namespace = pvc.namespace().unwrap_or_default();
     let spec = pvc.spec.as_ref();

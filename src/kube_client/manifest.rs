@@ -1,0 +1,768 @@
+//! Manifest CRUD and versioned JSON merge patches for namespaced objects.
+
+use kube::{
+    Api, ResourceExt,
+    api::{DeleteParams, Patch, PatchParams, PostParams},
+    core::{ApiResource, DynamicObject},
+};
+use serde_json::{Value, json};
+use tracing::instrument;
+
+use super::KubeClient;
+use crate::error::{Error, Result};
+
+/// Namespaced resource kinds supported by the manifest editor and CRUD commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditableKind {
+    Pod,
+    Service,
+    ConfigMap,
+    Secret,
+    StatefulSet,
+    DaemonSet,
+    Job,
+    CronJob,
+}
+
+impl EditableKind {
+    /// Kubernetes `Kind`.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pod => "Pod",
+            Self::Service => "Service",
+            Self::ConfigMap => "ConfigMap",
+            Self::Secret => "Secret",
+            Self::StatefulSet => "StatefulSet",
+            Self::DaemonSet => "DaemonSet",
+            Self::Job => "Job",
+            Self::CronJob => "CronJob",
+        }
+    }
+
+    fn plural(self) -> &'static str {
+        match self {
+            Self::Pod => "pods",
+            Self::Service => "services",
+            Self::ConfigMap => "configmaps",
+            Self::Secret => "secrets",
+            Self::StatefulSet => "statefulsets",
+            Self::DaemonSet => "daemonsets",
+            Self::Job => "jobs",
+            Self::CronJob => "cronjobs",
+        }
+    }
+
+    fn group_version(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Pod | Self::Service | Self::ConfigMap | Self::Secret => ("", "v1"),
+            Self::StatefulSet | Self::DaemonSet => ("apps", "v1"),
+            Self::Job | Self::CronJob => ("batch", "v1"),
+        }
+    }
+
+    /// Fully qualified API version written in the manifest.
+    pub fn api_version(self) -> &'static str {
+        match self {
+            Self::Pod | Self::Service | Self::ConfigMap | Self::Secret => "v1",
+            Self::StatefulSet | Self::DaemonSet => "apps/v1",
+            Self::Job | Self::CronJob => "batch/v1",
+        }
+    }
+
+    /// Whether new objects of this kind can be created and deleted from the UI.
+    pub fn supports_create(self) -> bool {
+        !matches!(self, Self::Pod | Self::Service)
+    }
+
+    /// Whether this kind can be deleted from the UI.
+    pub fn supports_delete(self) -> bool {
+        self.supports_create()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Snapshot {
+    pub yaml: String,
+    pub version: String,
+}
+
+/// A reviewed edit, including the exact patch submitted on confirmation.
+#[derive(Debug, Clone)]
+pub struct ManifestEditPreview {
+    pub kind: EditableKind,
+    pub namespace: String,
+    pub name: String,
+    pub diff: String,
+    /// A create preview posts a new object instead of patching an existing one.
+    pub creating: bool,
+    payload: serde_json::Value,
+}
+
+impl ManifestEditPreview {
+    #[cfg(test)]
+    pub(crate) fn for_test(kind: EditableKind, namespace: &str, name: &str, diff: &str) -> Self {
+        Self {
+            kind,
+            namespace: namespace.into(),
+            name: name.into(),
+            diff: diff.into(),
+            creating: false,
+            payload: serde_json::Value::Null,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_create_test(
+        kind: EditableKind,
+        namespace: &str,
+        name: &str,
+        diff: &str,
+    ) -> Self {
+        Self {
+            kind,
+            namespace: namespace.into(),
+            name: name.into(),
+            diff: diff.into(),
+            creating: true,
+            payload: serde_json::Value::Null,
+        }
+    }
+}
+
+/// The resource that a confirmed create or edit was applied to.
+#[derive(Debug, Clone)]
+pub struct AppliedManifest {
+    pub kind: EditableKind,
+    pub namespace: String,
+    pub name: String,
+    pub creating: bool,
+}
+
+/// Starting manifest for a new namespaced resource.
+pub fn create_template(kind: EditableKind, namespace: &str) -> String {
+    let (api_version, body) = match kind {
+        EditableKind::ConfigMap => ("v1", "data:\n  key: value\n"),
+        EditableKind::Secret => ("v1", "type: Opaque\nstringData:\n  key: value\n"),
+        EditableKind::StatefulSet => (
+            "apps/v1",
+            "spec:\n  serviceName: app\n  replicas: 1\n  selector:\n    matchLabels:\n      app: app\n  template:\n    metadata:\n      labels:\n        app: app\n    spec:\n      containers:\n        - name: app\n          image: nginx:1.27\n",
+        ),
+        EditableKind::DaemonSet => (
+            "apps/v1",
+            "spec:\n  selector:\n    matchLabels:\n      app: app\n  template:\n    metadata:\n      labels:\n        app: app\n    spec:\n      containers:\n        - name: app\n          image: nginx:1.27\n",
+        ),
+        EditableKind::Job => (
+            "batch/v1",
+            "spec:\n  template:\n    spec:\n      restartPolicy: Never\n      containers:\n        - name: job\n          image: busybox:1.36\n          command: [\"sh\", \"-c\", \"echo done\"]\n",
+        ),
+        EditableKind::CronJob => (
+            "batch/v1",
+            "spec:\n  schedule: \"*/5 * * * *\"\n  jobTemplate:\n    spec:\n      template:\n        spec:\n          restartPolicy: Never\n          containers:\n            - name: job\n              image: busybox:1.36\n              command: [\"sh\", \"-c\", \"echo done\"]\n",
+        ),
+        EditableKind::Pod | EditableKind::Service => return String::new(),
+    };
+    format!(
+        "apiVersion: {api_version}\nkind: {}\nmetadata:\n  name: \"\"\n  namespace: {namespace}\n{body}",
+        kind.label()
+    )
+}
+
+impl KubeClient {
+    fn editable_api(&self, kind: EditableKind, namespace: &str) -> Api<DynamicObject> {
+        let (group, version) = kind.group_version();
+        let resource = ApiResource {
+            group: group.into(),
+            version: version.into(),
+            api_version: kind.api_version().into(),
+            kind: kind.label().into(),
+            plural: kind.plural().into(),
+        };
+        Api::namespaced_with(self.client().clone(), namespace, &resource)
+    }
+
+    /// Keep the version outside the editable YAML for both patch requests.
+    #[instrument(skip(self))]
+    pub async fn get_editable_manifest(
+        &self,
+        kind: EditableKind,
+        namespace: &str,
+        name: &str,
+    ) -> Result<Snapshot> {
+        let api = self.editable_api(kind, namespace);
+        let object = api.get(name).await?;
+        let version = object
+            .resource_version()
+            .ok_or_else(|| Error::InvalidResource("Missing resourceVersion".into()))?;
+        let yaml = editable_yaml(object)?;
+        Ok(Snapshot { yaml, version })
+    }
+
+    #[instrument(skip(self, yaml, original))]
+    pub async fn preview_manifest_edit(
+        &self,
+        kind: EditableKind,
+        namespace: &str,
+        name: &str,
+        original: &Snapshot,
+        yaml: &str,
+    ) -> Result<ManifestEditPreview> {
+        let (name, mut edited) = parse_manifest_edit(kind, namespace, name, yaml)?;
+        let (_, before) = parse_manifest_edit(kind, namespace, &name, &original.yaml)?;
+        // Remove individual annotations, preserving hidden kubectl bookkeeping.
+        if before["metadata"]["annotations"].is_object()
+            && edited["metadata"]["annotations"].is_null()
+        {
+            edited["metadata"]["annotations"] = json!({});
+        }
+        let mut patch = merge_delta(&before, &edited);
+        patch["metadata"]["resourceVersion"] = original.version.clone().into();
+        let proposed = self
+            .editable_api(kind, namespace)
+            .patch(&name, &apply_params().dry_run(), &Patch::Merge(&patch))
+            .await?;
+        let before = &original.yaml;
+        let after = editable_yaml(proposed)?;
+        let diff = similar::TextDiff::from_lines(before, &after)
+            .unified_diff()
+            .context_radius(3)
+            .header("live", "dry-run")
+            .to_string();
+        Ok(ManifestEditPreview {
+            kind,
+            namespace: namespace.into(),
+            name,
+            diff,
+            creating: false,
+            payload: patch,
+        })
+    }
+
+    /// Validate a new manifest with a dry-run create and review what will be created.
+    #[instrument(skip(self, yaml))]
+    pub async fn preview_manifest_create(
+        &self,
+        kind: EditableKind,
+        namespace: &str,
+        yaml: &str,
+    ) -> Result<ManifestEditPreview> {
+        if !kind.supports_create() {
+            return Err(Error::InvalidResource(format!(
+                "Creating {} is not supported",
+                kind.label()
+            )));
+        }
+        let (name, object) = parse_manifest_create(kind, namespace, yaml)?;
+        let dynamic = dynamic_object(object.clone())?;
+        let proposed = self
+            .editable_api(kind, namespace)
+            .create(
+                &PostParams {
+                    dry_run: true,
+                    ..Default::default()
+                },
+                &dynamic,
+            )
+            .await?;
+        let after = editable_yaml(proposed)?;
+        let diff = similar::TextDiff::from_lines("", &after)
+            .unified_diff()
+            .context_radius(3)
+            .header("new", "dry-run")
+            .to_string();
+        Ok(ManifestEditPreview {
+            kind,
+            namespace: namespace.into(),
+            name,
+            diff,
+            creating: true,
+            payload: object,
+        })
+    }
+
+    /// Submit the exact patch or new object that was previewed.
+    ///
+    /// An edit's `resourceVersion` turns a concurrent change into a conflict,
+    /// and a create is a POST so it can never overwrite an existing object.
+    #[instrument(skip(self, preview))]
+    pub async fn apply_manifest_edit(
+        &self,
+        preview: ManifestEditPreview,
+    ) -> Result<AppliedManifest> {
+        let api = self.editable_api(preview.kind, &preview.namespace);
+        if preview.creating {
+            let object = dynamic_object(preview.payload)?;
+            api.create(&PostParams::default(), &object).await?;
+        } else {
+            api.patch(
+                &preview.name,
+                &apply_params(),
+                &Patch::Merge(&preview.payload),
+            )
+            .await?;
+        }
+        Ok(AppliedManifest {
+            kind: preview.kind,
+            namespace: preview.namespace,
+            name: preview.name,
+            creating: preview.creating,
+        })
+    }
+
+    /// Delete one namespaced object with Kubernetes' default propagation policy.
+    #[instrument(skip(self))]
+    pub async fn delete_resource(
+        &self,
+        kind: EditableKind,
+        namespace: &str,
+        name: &str,
+    ) -> Result<()> {
+        if !kind.supports_delete() {
+            return Err(Error::InvalidResource(format!(
+                "Deleting {} is not supported",
+                kind.label()
+            )));
+        }
+        self.editable_api(kind, namespace)
+            .delete(name, &DeleteParams::default())
+            .await?;
+        Ok(())
+    }
+}
+
+fn apply_params() -> PatchParams {
+    PatchParams::default().validation_strict()
+}
+
+fn dynamic_object(value: Value) -> Result<DynamicObject> {
+    serde_json::from_value(value).map_err(|e| Error::InvalidResource(e.to_string()))
+}
+
+fn editable_yaml(object: DynamicObject) -> Result<String> {
+    let mut value =
+        serde_json::to_value(object).map_err(|e| Error::InvalidResource(e.to_string()))?;
+    clean_manifest(&mut value);
+    render_manifest(&value)
+}
+
+// RFC 7396: omitted keys survive, null deletes a key, arrays are replaced as a unit.
+fn merge_delta(before: &Value, after: &Value) -> Value {
+    let (Some(old), Some(new)) = (before.as_object(), after.as_object()) else {
+        return after.clone();
+    };
+    let mut patch = json!({});
+    for key in old.keys().filter(|key| !new.contains_key(*key)) {
+        patch[key] = Value::Null;
+    }
+    for (key, value) in new {
+        if old.get(key) != Some(value) {
+            patch[key] = merge_delta(&before[key], value);
+        }
+    }
+    patch
+}
+
+/// Parse an edited YAML manifest and check it still identifies the same
+/// namespaced resource. Unknown fields stay in the JSON patch so strict
+/// validation can report typos instead of silently dropping them.
+fn parse_manifest(
+    kind: EditableKind,
+    namespace: &str,
+    yaml: &str,
+) -> Result<(String, serde_json::Value)> {
+    let value: serde_yaml::Value =
+        serde_yaml::from_str(yaml).map_err(|e| Error::InvalidResource(e.to_string()))?;
+    let mut patch =
+        serde_json::to_value(value).map_err(|e| Error::InvalidResource(e.to_string()))?;
+    if patch["apiVersion"] != kind.api_version() || patch["kind"] != kind.label() {
+        return Err(Error::InvalidResource(format!(
+            "Expected a {} {} manifest",
+            kind.api_version(),
+            kind.label()
+        )));
+    }
+    let name = patch["metadata"]["name"]
+        .as_str()
+        .filter(|s| {
+            !s.is_empty()
+                && s.split('.').all(|part| {
+                    !part.is_empty()
+                        && !part.starts_with('-')
+                        && !part.ends_with('-')
+                        && part
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                })
+        })
+        .ok_or_else(|| Error::InvalidResource("Missing or invalid metadata.name".into()))?
+        .to_owned();
+    if !patch["metadata"]["namespace"].is_null() && patch["metadata"]["namespace"] != namespace {
+        return Err(Error::InvalidResource(format!(
+            "metadata.namespace must match {namespace}"
+        )));
+    }
+    patch["metadata"]["namespace"] = namespace.into();
+    clean_manifest(&mut patch);
+    Ok((name, patch))
+}
+
+fn parse_manifest_edit(
+    kind: EditableKind,
+    namespace: &str,
+    expected_name: &str,
+    yaml: &str,
+) -> Result<(String, serde_json::Value)> {
+    let (name, patch) = parse_manifest(kind, namespace, yaml)?;
+    if name != expected_name {
+        return Err(Error::InvalidResource(format!(
+            "metadata.name must stay {expected_name}"
+        )));
+    }
+    Ok((expected_name.to_owned(), patch))
+}
+
+fn parse_manifest_create(
+    kind: EditableKind,
+    namespace: &str,
+    yaml: &str,
+) -> Result<(String, serde_json::Value)> {
+    parse_manifest(kind, namespace, yaml)
+}
+
+/// Remove status and server bookkeeping that a manifest edit cannot own.
+fn clean_manifest(value: &mut serde_json::Value) {
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    object.remove("status");
+    let Some(metadata) = object.get_mut("metadata").and_then(|m| m.as_object_mut()) else {
+        return;
+    };
+    for key in [
+        "managedFields",
+        "creationTimestamp",
+        "resourceVersion",
+        "generation",
+        "uid",
+        "selfLink",
+    ] {
+        metadata.remove(key);
+    }
+    let remove_annotations = if let Some(annotations) = metadata
+        .get_mut("annotations")
+        .and_then(|a| a.as_object_mut())
+    {
+        annotations.remove("kubectl.kubernetes.io/last-applied-configuration");
+        annotations.is_empty()
+    } else {
+        false
+    };
+    if remove_annotations {
+        metadata.remove("annotations");
+    }
+}
+
+/// Render JSON as YAML with `apiVersion`, `kind` and `metadata` first so
+/// diffs stay readable and stable.
+fn render_manifest(value: &serde_json::Value) -> Result<String> {
+    let yaml = serde_yaml::to_value(value).map_err(|e| Error::InvalidResource(e.to_string()))?;
+    let serde_yaml::Value::Mapping(mut map) = yaml else {
+        return Err(Error::InvalidResource("Manifest must be an object".into()));
+    };
+    let mut ordered = serde_yaml::Mapping::new();
+    for key in ["apiVersion", "kind", "metadata"] {
+        if let Some(item) = map.remove(key) {
+            ordered.insert(serde_yaml::Value::String(key.into()), item);
+        }
+    }
+    for (key, item) in map {
+        ordered.insert(key, item);
+    }
+    serde_yaml::to_string(&serde_yaml::Value::Mapping(ordered))
+        .map_err(|e| Error::InvalidResource(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CONFIG_MAP: &str = "\
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: app-config
+  namespace: prod
+  resourceVersion: \"12\"
+  managedFields: []
+  annotations:
+    kubectl.kubernetes.io/last-applied-configuration: old
+status: ignored
+data:
+  APP_ENV: prod
+  UNKNOWN_FIELD: keep
+";
+
+    #[test]
+    fn parse_edit_preserves_unknown_fields_and_drops_server_fields() {
+        let (name, patch) =
+            parse_manifest_edit(EditableKind::ConfigMap, "prod", "app-config", CONFIG_MAP).unwrap();
+        assert_eq!(name, "app-config");
+        assert_eq!(patch["data"]["UNKNOWN_FIELD"], "keep");
+        assert_eq!(patch["metadata"]["namespace"], "prod");
+        assert!(patch["status"].is_null());
+        assert!(patch["metadata"]["managedFields"].is_null());
+        assert!(patch["metadata"]["resourceVersion"].is_null());
+        assert!(patch["metadata"]["annotations"].is_null());
+    }
+
+    #[test]
+    fn parse_edit_rejects_wrong_or_ambiguous_targets() {
+        for invalid in [
+            CONFIG_MAP.replace("ConfigMap", "Pod"),
+            CONFIG_MAP.replace("apiVersion: v1", "apiVersion: apps/v1"),
+            CONFIG_MAP.replace("app-config", "other"),
+            CONFIG_MAP.replace("namespace: prod", "namespace: dev"),
+            CONFIG_MAP.replace("app-config", "../bad"),
+            format!("{CONFIG_MAP}---\n{CONFIG_MAP}"),
+            "metadata: [".into(),
+            "".into(),
+        ] {
+            assert!(
+                parse_manifest_edit(EditableKind::ConfigMap, "prod", "app-config", &invalid)
+                    .is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn clean_and_render_are_canonical_and_readable() {
+        let mut value = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": "web-0",
+                "namespace": "prod",
+                "uid": "abc",
+                "resourceVersion": "9",
+                "creationTimestamp": "2026-01-01T00:00:00Z",
+                "generation": 2,
+                "managedFields": [{"manager": "x"}],
+                "labels": {"app": "web"}
+            },
+            "status": {"phase": "Running"},
+            "spec": {"containers": [{"name": "web", "image": "nginx"}]}
+        });
+        clean_manifest(&mut value);
+        let yaml = render_manifest(&value).unwrap();
+        assert!(!yaml.contains("status:"));
+        assert!(!yaml.contains("uid:"));
+        assert!(!yaml.contains("resourceVersion:"));
+        assert!(!yaml.contains("managedFields:"));
+        assert!(yaml.contains("labels:"));
+        assert!(yaml.contains("app: web"));
+        assert!(yaml.starts_with("apiVersion: v1\nkind: Pod\nmetadata:\n"));
+        assert_eq!(yaml, render_manifest(&value).unwrap());
+    }
+
+    #[tokio::test]
+    async fn dry_run_and_confirmation_send_the_same_versioned_changes() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = kube::Client::try_from(kube::Config::new(url.parse().unwrap())).unwrap();
+        let kube = KubeClient::from_client(client);
+        let server = tokio::spawn(async move {
+            for step in 0..3 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(socket);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let method = if step == 0 { "GET" } else { "PATCH" };
+                assert!(
+                    line.starts_with(&format!("{method} /api/v1/namespaces/prod/configmaps/app "))
+                        || line.starts_with(&format!(
+                            "{method} /api/v1/namespaces/prod/configmaps/app?"
+                        )),
+                    "{line}"
+                );
+                assert_eq!(line.contains("dryRun=All"), step == 1);
+                if step != 0 {
+                    assert!(line.contains("fieldValidation=Strict"));
+                }
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(size) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = size.trim().parse().unwrap();
+                    }
+                }
+                if step != 0 {
+                    let mut body = vec![0; length];
+                    stream.read_exact(&mut body).await.unwrap();
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(&body).unwrap(),
+                        json!({"metadata":{"resourceVersion":"42"},"data":{"remove":null,"setting":"new"}})
+                    );
+                }
+                let data = if step == 0 {
+                    json!({"remove":"x","setting":"old","keep":"a"})
+                } else {
+                    json!({"setting":"new","keep":"a"})
+                };
+                let body = json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"app","namespace":"prod","resourceVersion":"42"},"data":data}).to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                stream
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        let kind = EditableKind::ConfigMap;
+        let original = kube
+            .get_editable_manifest(kind, "prod", "app")
+            .await
+            .unwrap();
+        let draft = original
+            .yaml
+            .replace("setting: old", "setting: new")
+            .replace("  remove: x\n", "");
+        let review = kube
+            .preview_manifest_edit(kind, "prod", "app", &original, &draft)
+            .await
+            .unwrap();
+        assert!(review.diff.contains("+  setting: new"));
+        kube.apply_manifest_edit(review).await.unwrap();
+        server.await.unwrap();
+    }
+    #[test]
+    fn create_parses_every_supported_kind_and_checks_identity() {
+        for kind in [
+            EditableKind::ConfigMap,
+            EditableKind::Secret,
+            EditableKind::StatefulSet,
+            EditableKind::DaemonSet,
+            EditableKind::Job,
+            EditableKind::CronJob,
+        ] {
+            let draft = create_template(kind, "prod").replace("name: \"\"", "name: demo");
+            let (name, value) = parse_manifest_create(kind, "prod", &draft).unwrap();
+            assert_eq!(name, "demo");
+            assert_eq!(value["apiVersion"], kind.api_version());
+            assert_eq!(value["kind"], kind.label());
+            assert_eq!(value["metadata"]["namespace"], "prod");
+        }
+        assert!(parse_manifest_create(EditableKind::Pod, "prod", "x").is_err());
+        let wrong =
+            "apiVersion: apps/v1\nkind: StatefulSet\nmetadata:\n  name: demo\n  namespace: prod\n";
+        assert!(parse_manifest_create(EditableKind::DaemonSet, "prod", wrong).is_err());
+        assert!(parse_manifest_create(EditableKind::StatefulSet, "prod", wrong).is_ok());
+        assert!(parse_manifest_create(EditableKind::StatefulSet, "dev", wrong).is_err());
+        assert!(!EditableKind::Pod.supports_create());
+        assert!(!EditableKind::Service.supports_create());
+        assert!(EditableKind::ConfigMap.supports_delete());
+        assert!(!create_template(EditableKind::Pod, "prod").contains("kind:"));
+    }
+
+    #[tokio::test]
+    async fn create_preview_and_confirmation_post_the_same_manifest() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = kube::Client::try_from(kube::Config::new(url.parse().unwrap())).unwrap();
+        let kube = KubeClient::from_client(client);
+        let submitted = json!({
+            "apiVersion": "apps/v1",
+            "kind": "StatefulSet",
+            "metadata": {"name": "demo", "namespace": "prod"},
+            "spec": {"replicas": 1}
+        });
+        let server = tokio::spawn(async move {
+            for step in 0..2 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(socket);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                assert!(
+                    line.starts_with("POST /apis/apps/v1/namespaces/prod/statefulsets"),
+                    "{line}"
+                );
+                assert_eq!(line.contains("dryRun=All"), step == 0);
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(size) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = size.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                stream.read_exact(&mut body).await.unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&body).unwrap(),
+                    submitted,
+                    "POST body step {step}"
+                );
+                let response_body = json!({
+                    "apiVersion": "apps/v1",
+                    "kind": "StatefulSet",
+                    "metadata": {
+                        "name": "demo",
+                        "namespace": "prod",
+                        "uid": "abc",
+                        "resourceVersion": "7",
+                        "creationTimestamp": "2026-01-01T00:00:00Z"
+                    },
+                    "spec": {"replicas": 1},
+                    "status": {"readyReplicas": 0}
+                })
+                .to_string();
+                let response = format!(
+                    "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{response_body}",
+                    response_body.len()
+                );
+                stream
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        let draft = r#"apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: demo
+  namespace: prod
+  resourceVersion: "99"
+  managedFields: []
+spec:
+  replicas: 1
+status:
+  readyReplicas: 5
+"#;
+        let preview = kube
+            .preview_manifest_create(EditableKind::StatefulSet, "prod", draft)
+            .await
+            .unwrap();
+        assert!(preview.creating);
+        assert_eq!(preview.name, "demo");
+        assert!(preview.diff.contains("+kind: StatefulSet"));
+        assert!(!preview.diff.contains("resourceVersion"));
+        assert!(!preview.diff.contains("uid:"));
+        assert!(!preview.diff.contains("status:"));
+        let applied = kube.apply_manifest_edit(preview).await.unwrap();
+        assert!(applied.creating);
+        assert_eq!(applied.kind, EditableKind::StatefulSet);
+        server.await.unwrap();
+    }
+}

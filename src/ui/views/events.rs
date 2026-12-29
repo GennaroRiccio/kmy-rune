@@ -62,10 +62,18 @@ pub fn view(s: &AppState, t: &tok::Theme) -> El {
             st.events_warnings_only = !st.events_warnings_only;
         }));
 
-    let empty_message = if s.events_warnings_only {
+    let status = &s.event_list_status;
+    let error = status.error_message("events");
+    let empty_message = if let Some(error) = error.as_deref() {
+        error
+    } else if !status.loaded {
+        "Loading events…"
+    } else if total == 0 {
+        "No recent events."
+    } else if s.events_warnings_only {
         "No warning events match the current filter."
     } else {
-        "No events visible with the current credentials."
+        "No events match the namespace or search."
     };
 
     let table = col()
@@ -124,8 +132,18 @@ pub fn view(s: &AppState, t: &tok::Theme) -> El {
         .h_full()
         .min_h(0.0)
         .gap(tok::space::S2)
-        .child(header)
-        .child(table);
+        .child(header);
+    if let Some(error) = error.filter(|_| count > 0) {
+        root = root
+            .child(pill("Stale · showing the last event list", theme::warn()))
+            .child(
+                text(error)
+                    .font(type_::LABEL)
+                    .color(t.text_secondary)
+                    .truncate(),
+            );
+    }
+    root = root.child(table);
 
     if let Some(selected) = s.selected_event_summary() {
         root = root.child(detail_panel(event_detail(selected, t)));

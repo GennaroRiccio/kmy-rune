@@ -2,19 +2,23 @@
 
 pub mod alerts;
 pub mod app_logs;
+pub(crate) mod connections;
 pub mod deployments;
 pub mod endpoints;
 pub mod events;
 pub mod gateways;
 pub mod http_routes;
 pub mod ingress;
+mod inspector;
 pub mod logs;
+mod manifest;
 pub mod metrics;
 pub mod namespaces;
 pub mod network_policies;
 pub mod nodes;
 pub mod overview;
 pub mod pods;
+pub mod resources;
 pub mod services;
 pub mod volumes;
 
@@ -22,7 +26,7 @@ use rune::tok::{self, type_};
 use rune::{
     Cx, El, LoopSpec, SpringPair, TextStyle, Transition, Vec2, col, el, row, text, text_input,
 };
-use rune_kit::{Sidebar, SidebarRow, SidebarSection, Toolbar};
+use rune_kit::{Sidebar, SidebarRow, SidebarSection};
 
 use super::components::{button, pill};
 use super::state::{AppState, NavTab};
@@ -31,10 +35,19 @@ use super::theme;
 /// Root view: top bar, sidebar, and the active tab.
 pub fn root_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     let t = theme::theme(s.dark);
+    if let Some(target) = &s.switching_to {
+        return col().w_full().h_full().fill(t.bg).center().child(
+            text(format!("Connecting to {target}…"))
+                .font(type_::SECTION)
+                .color(t.text),
+        );
+    }
 
     let mut root = col()
         .w_full()
         .h_full()
+        .on_layout(|st: &mut AppState, [_, _, width, _]| st.window_width = width)
+        .on_key_preview(super::state::global_key)
         .fill(t.bg)
         .child(top_bar(s, &t))
         .child(el().w_full().h(1.0).fill(t.separator))
@@ -48,11 +61,67 @@ pub fn root_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 .child(content(s, &t)),
         );
 
-    for overlay in confirm_overlays(s, &t) {
+    for overlay in pods::action_menu(s)
+        .into_iter()
+        .chain(confirm_overlays(s, &t))
+    {
         root = root.child(overlay);
     }
     if s.ns_menu_open {
         root = root.child(ns_menu(s, &t));
+    }
+    if s.context_menu {
+        let mut list = col()
+            .w_full()
+            .max_h(320.0)
+            .scroll(rune::ScrollSpec::default())
+            .gap(2.0);
+        for context in &s.kube.contexts {
+            let active = Some(context) == s.kube.context.as_ref();
+            let name = context.clone();
+            let mut item = row()
+                .key(format!("context:{name}"))
+                .w_full()
+                .items_center()
+                .padding(tok::space::S2)
+                .gap(tok::space::S2)
+                .radius(tok::radius::SM)
+                .hover_fill(t.hover)
+                .focusable(true)
+                .child(
+                    text(context.clone())
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .font(type_::BODY)
+                        .color(t.text),
+                )
+                .on_press(move |st: &mut AppState| st.switch_context(&name));
+            if active {
+                item = item
+                    .fill(t.control_track)
+                    .child(pill("Active", theme::info()));
+            }
+            list = list.child(item);
+        }
+        let mut layer = Vec::new();
+        rune_kit::Dialog::new("context-menu", "Kubernetes context")
+            .open(true)
+            .width(460.0_f32.min(s.window_width - 32.0).max(240.0))
+            .fit()
+            .description(format!(
+                "Current API: {} · Switching affects this window only.",
+                s.kube.server
+            ))
+            .on_close(|st: &mut AppState| st.context_menu = false)
+            .child(list)
+            .child(button("Cancel", &t).on_press(|st: &mut AppState| st.context_menu = false))
+            .build(rune_theme_opencode::kit(s.dark), &mut layer);
+        for overlay in layer {
+            root = root.child(overlay);
+        }
+    }
+    if s.palette_open {
+        root = root.child(palette(s, &t));
     }
     if let Some(toasts) = toast_layer(s) {
         root = root.child(toasts);
@@ -69,7 +138,12 @@ fn ns_menu(s: &AppState, t: &tok::Theme) -> El {
 
     col()
         .key("ns-menu")
-        .pin(None, Some(52.0), Some(100.0), None)
+        .pin(
+            Some(s.ns_menu_anchor.0),
+            Some(s.ns_menu_anchor.1),
+            None,
+            None,
+        )
         .w(260.0)
         .max_h(380.0)
         // Pops out of the toolbar button's corner, the way a menu should.
@@ -119,25 +193,63 @@ fn ns_menu_item(s: &AppState, t: &tok::Theme, namespace: Option<String>) -> El {
 }
 
 fn top_bar(s: &AppState, t: &tok::Theme) -> El {
-    let kit = rune_theme_opencode::kit(s.dark);
-
-    let mut bar = Toolbar::new()
-        .leading(
+    let mut bar = row()
+        .w_full()
+        .flex_wrap()
+        .items_center()
+        .gap(tok::space::S2)
+        .padding(tok::space::S2)
+        .child(
             text(&s.app_title)
-                .font(type_::TITLE)
+                .font(type_::SECTION)
                 .color(t.text)
                 .truncate(),
         )
-        .leading(
-            text(format!(
-                "{} nodes · {} pods · {} deployments",
-                s.nodes.len(),
-                s.pods.len(),
-                s.deployments.len()
-            ))
-            .font(type_::LABEL)
-            .color(t.text_secondary),
-        );
+        .child(if let Some(context) = &s.kube.context {
+            row()
+                .key("context-picker")
+                .items_center()
+                .gap(6.0)
+                .max_w(260.0)
+                .px(10.0)
+                .py(5.0)
+                .radius(tok::radius::SM)
+                .fill(t.control_track)
+                .hover_fill(t.hover)
+                .focusable(true)
+                .label("Switch Kubernetes context")
+                .child(
+                    text(context.clone())
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate()
+                        .font(type_::LABEL)
+                        .color(t.text),
+                )
+                .child(text("▾").color(t.text_secondary))
+                .on_press(|st: &mut AppState| {
+                    if st.deploy_dialog.is_some()
+                        || st.manifest_editor.is_some()
+                        || st.file_dialog.is_some()
+                        || st.ns_create_open
+                    {
+                        st.push_toast(
+                            false,
+                            "Close the open editor or form before switching context",
+                        );
+                        return;
+                    }
+                    st.ns_menu_open = false;
+                    st.pod_menu = None;
+                    st.context_menu = true;
+                })
+        } else {
+            text(format!("API: {}", s.kube.server))
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .max_w(240.0)
+                .truncate()
+        });
 
     // Search box: filters pods and events by name/reason/message.
     let search = text_input(&s.search_edit, TextStyle::new(13.0, 400.0))
@@ -153,31 +265,62 @@ fn top_bar(s: &AppState, t: &tok::Theme) -> El {
         .on_input_change(|st: &mut AppState, _tx| {
             st.search_query = st.search_edit.text.clone();
         });
-    bar = bar.trailing(search);
+    bar = bar.child(search);
 
     // Namespace picker: toggles an overlay listing every available namespace.
     let ns_label = format!("ns: {} ▾", s.selected_namespace.as_deref().unwrap_or("all"));
-    bar = bar.trailing(button(&ns_label, t).on_press(|st: &mut AppState| {
-        st.ns_menu_open = !st.ns_menu_open;
-    }));
+    bar = bar.child(
+        button(&ns_label, t)
+            .max_w(220.0)
+            .key("namespace-picker")
+            .on_press_tx(|st: &mut AppState, tx| {
+                st.pod_menu = None;
+                st.ns_menu_open = !st.ns_menu_open;
+                tx.read_layout("namespace-picker", |st: &mut AppState, rect, _| {
+                    if let Some([x, y, _, h]) = rect {
+                        st.ns_menu_anchor =
+                            (x.min((st.window_width - 268.0).max(0.0)), y + h + 4.0);
+                    }
+                });
+            }),
+    );
 
     if s.loading {
         // A slow pulse, so a refresh that takes a moment reads as work in
         // progress instead of a frozen screen. Loops keep running across
         // poll-driven commits, unlike transitions.
-        bar = bar.trailing(
+        bar = bar.child(
             pill("Refreshing…", super::theme::info())
                 .looping(LoopSpec::opacity(1.2, 0.0, 0.55, 1.0)),
         );
+    } else if let Some(last) = s.last_refresh {
+        let label = if s.refresh_failed {
+            "Partial refresh"
+        } else {
+            "Updated"
+        };
+        bar = bar.child(pill(
+            &format!(
+                "{label} {}",
+                last.with_timezone(&chrono::Local).format("%H:%M:%S")
+            ),
+            if s.refresh_failed {
+                theme::warn()
+            } else {
+                theme::good()
+            },
+        ));
+    } else {
+        bar = bar.child(pill("Waiting for data", theme::info()));
     }
     if s.critical_alert_count() > 0 {
-        bar = bar.trailing(pill(
+        bar = bar.child(pill(
             &format!("{} critical", s.critical_alert_count()),
             super::theme::bad(),
         ));
     }
     if let Some(error) = &s.error_message {
-        bar = bar.trailing(
+        bar = bar.child(
             text(error.clone())
                 .font(type_::LABEL)
                 .color(super::theme::bad())
@@ -188,50 +331,109 @@ fn top_bar(s: &AppState, t: &tok::Theme) -> El {
 
     // Theme toggle: shows the palette it switches to.
     let theme_label = if s.dark { "☀ Light" } else { "☾ Dark" };
-    bar = bar.trailing(button(theme_label, t).on_press(|st: &mut AppState| st.toggle_theme()));
+    bar = bar.child(button(theme_label, t).on_press(|st: &mut AppState| st.toggle_theme()));
 
-    bar.trailing(button("Refresh", t).on_press(|st: &mut AppState| {
+    bar.child(button("Refresh", t).on_press(|st: &mut AppState| {
         st.error_message = None;
         st.ns_menu_open = false;
         st.dispatch(super::state::UiEvent::RefreshAll);
     }))
-    .build(kit)
+}
+
+pub(super) fn sidebar_width(s: &AppState) -> f32 {
+    if s.sidebar_collapsed || s.window_width < 820.0 {
+        56.0
+    } else {
+        190.0
+    }
 }
 
 fn sidebar(s: &AppState, t: &tok::Theme) -> El {
     let kit = rune_theme_opencode::kit(s.dark);
-
-    let mut section = SidebarSection::new("Cluster");
-    for tab in NavTab::ALL {
-        // Gateway API tabs only exist on clusters that serve the CRDs.
-        if tab.needs_gateway_api() && !s.gateway_api {
-            continue;
+    use NavTab::*;
+    let width = sidebar_width(s);
+    let compact = width < 100.0;
+    let mut nav = Sidebar::new().label("Navigation").inset(5.0);
+    let groups: &[(&str, &[(NavTab, &str)])] = &[
+        (
+            "Cluster",
+            &[(Overview, "◉"), (Nodes, "▤"), (Namespaces, "▱")],
+        ),
+        (
+            "Workloads",
+            &[
+                (Pods, "⬡"),
+                (Deployments, "▣"),
+                (StatefulSets, "▤"),
+                (DaemonSets, "▥"),
+                (Jobs, "✓"),
+                (CronJobs, "◷"),
+                (Volumes, "▰"),
+            ],
+        ),
+        ("Configuration", &[(ConfigMaps, "⌸"), (Secrets, "⚿")]),
+        (
+            "Networking",
+            &[
+                (Connections, "⇆"),
+                (Services, "↔"),
+                (Ingresses, "⇥"),
+                (Endpoints, "⋯"),
+                (NetworkPolicies, "◇"),
+                (Gateways, "⇄"),
+                (HttpRoutes, "↳"),
+            ],
+        ),
+        (
+            "Observability",
+            &[
+                (Metrics, "▥"),
+                (Events, "⚡"),
+                (Alerts, "△"),
+                (Logs, "≡"),
+                (AppLogs, "⌘"),
+            ],
+        ),
+    ];
+    for (group, tabs) in groups {
+        let mut section = SidebarSection::new(if compact { "" } else { group }).key(*group);
+        for &(tab, icon) in *tabs {
+            if tab.needs_gateway_api() && !s.gateway_api {
+                continue;
+            }
+            let label = if compact {
+                icon.to_owned()
+            } else {
+                format!("{icon}  {}", tab.label())
+            };
+            section = section.row(
+                SidebarRow::new(label)
+                    .selected(s.active_tab == tab)
+                    .on_select(move |st: &mut AppState, _tx: &mut rune::Tx| {
+                        st.active_tab = tab;
+                        st.ns_menu_open = false;
+                        st.pod_menu = None;
+                    })
+                    .build(kit)
+                    .key(tab.label())
+                    .label(tab.label()),
+            );
         }
-        let row = SidebarRow::new(tab.label())
-            .selected(s.active_tab == tab)
-            .on_select(move |st: &mut AppState, _tx: &mut rune::Tx| {
-                st.active_tab = tab;
-                st.ns_menu_open = false;
-            })
-            .build(kit);
-        section = section.row(row);
+        nav = nav.section(section);
     }
-
-    let footer = text(format!(
-        "ns: {}",
-        s.selected_namespace.as_deref().unwrap_or("all")
-    ))
-    .font(type_::LABEL)
-    .color(t.text_secondary);
-
-    el().w(210.0).h_full().min_h(0.0).fill(t.card).child(
-        Sidebar::new()
-            .label("Navigation")
-            .inset(10.0)
-            .section(section)
-            .footer(footer)
-            .build(kit),
-    )
+    let mut sidebar = col().w(width).h_full().min_h(0.0).fill(t.card);
+    if s.window_width >= 820.0 {
+        sidebar = sidebar.child(
+            button(if compact { "»" } else { "« Collapse" }, t)
+                .label(if compact {
+                    "Expand navigation"
+                } else {
+                    "Collapse navigation"
+                })
+                .on_press(|st: &mut AppState| st.sidebar_collapsed = !st.sidebar_collapsed),
+        );
+    }
+    sidebar.child(col().grow(1.0).min_w(0.0).min_h(0.0).child(nav.build(kit)))
 }
 
 fn content(s: &AppState, t: &tok::Theme) -> El {
@@ -240,6 +442,8 @@ fn content(s: &AppState, t: &tok::Theme) -> El {
     // below fades the old one out instead of morphing one table into another.
     let (key, view) = if s.file_dialog.is_some() {
         ("file-editor", logs::file_editor(s, t))
+    } else if let Some(editor) = &s.manifest_editor {
+        ("manifest-editor", manifest::view(editor, t))
     } else if s.deploy_dialog.is_some() {
         ("deploy-editor", deployments::deploy_editor(s, t))
     } else {
@@ -251,12 +455,19 @@ fn content(s: &AppState, t: &tok::Theme) -> El {
                 NavTab::Namespaces => namespaces::view(s, t),
                 NavTab::Pods => pods::view(s, t),
                 NavTab::Deployments => deployments::view(s, t),
+                NavTab::StatefulSets => resources::stateful_sets(s, t),
+                NavTab::DaemonSets => resources::daemon_sets(s, t),
+                NavTab::Jobs => resources::jobs(s, t),
+                NavTab::CronJobs => resources::cron_jobs(s, t),
                 NavTab::Services => services::view(s, t),
                 NavTab::Ingresses => ingress::view(s, t),
                 NavTab::Endpoints => endpoints::view(s, t),
                 NavTab::NetworkPolicies => network_policies::view(s, t),
                 NavTab::Volumes => volumes::view(s, t),
                 NavTab::Metrics => metrics::view(s, t),
+                NavTab::Connections => connections::view(s, t),
+                NavTab::ConfigMaps => resources::config_maps(s, t),
+                NavTab::Secrets => resources::secrets(s, t),
                 NavTab::Logs => logs::view(s, t),
                 NavTab::AppLogs => app_logs::view(s, t),
                 NavTab::Events => events::view(s, t),
@@ -283,6 +494,94 @@ fn content(s: &AppState, t: &tok::Theme) -> El {
         )
 }
 
+/// Ctrl+K command palette: jump to any visible tab or run a global action.
+/// Typing goes to the autofocused field; navigation keys are previewed by
+/// [`super::state::global_key`] before the field sees them.
+fn palette(s: &AppState, t: &tok::Theme) -> El {
+    let entries = s.palette_entries();
+    let selected = if entries.is_empty() {
+        0
+    } else {
+        s.palette_index.min(entries.len() - 1)
+    };
+    let query = text_input(&s.palette_query, TextStyle::new(14.0, 400.0))
+        .key("palette-query")
+        .on_key_preview(super::state::global_key)
+        .single_line()
+        .label("Command palette")
+        .placeholder("Type a tab or action…", t.text_secondary)
+        .autofocus()
+        .w_full()
+        .px(tok::space::S3)
+        .py(8.0)
+        .radius(tok::radius::SM)
+        .fill(t.control_track)
+        .on_edit(|st: &mut AppState| &mut st.palette_query)
+        .on_input_change(|st: &mut AppState, _tx| st.palette_index = 0);
+    let mut list = col()
+        .w_full()
+        .gap(2.0)
+        .max_h(340.0)
+        .scroll(rune::ScrollSpec::default());
+    if entries.is_empty() {
+        list = list.child(
+            el().padding(tok::space::S3).child(
+                text("No matching commands.")
+                    .font(type_::BODY)
+                    .color(t.text_secondary),
+            ),
+        );
+    }
+    for (index, entry) in entries.iter().enumerate() {
+        let mut item = row()
+            .key(format!("palette-entry-{index}"))
+            .w_full()
+            .items_center()
+            .gap(tok::space::S3)
+            .px(tok::space::S3)
+            .py(7.0)
+            .radius(tok::radius::SM)
+            .focusable(true)
+            .hover_fill(t.hover)
+            .on_press(move |st: &mut AppState| {
+                st.palette_index = index;
+                st.run_palette();
+            })
+            .child(
+                text(entry.label.clone())
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .font(type_::BODY)
+                    .color(t.text)
+                    .truncate(),
+            )
+            .child(
+                text(entry.hint.clone())
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+            );
+        if index == selected {
+            item = item.fill(t.control_track);
+        }
+        list = list.child(item);
+    }
+    let mut layer = Vec::new();
+    rune_kit::Dialog::new("command-palette", "Command palette")
+        .open(true)
+        .width(560.0_f32.min(s.window_width - 32.0).max(280.0))
+        .fit()
+        .description("Ctrl+K to open · ↑↓ to select · Enter to run · Esc to close")
+        .on_close(|st: &mut AppState| st.close_palette())
+        .child(query)
+        .child(list)
+        .build(rune_theme_opencode::kit(s.dark), &mut layer);
+    let mut overlay = col().w_full().h_full();
+    for element in layer {
+        overlay = overlay.child(element);
+    }
+    overlay
+}
+
 /// Kit dialog for destructive actions: scrim, message and confirm/cancel.
 fn confirm_overlays(s: &AppState, t: &tok::Theme) -> Vec<El> {
     let Some(dialog) = s.confirm_dialog.as_ref() else {
@@ -296,36 +595,49 @@ fn confirm_overlays(s: &AppState, t: &tok::Theme) -> Vec<El> {
         .items_center()
         .child(el().grow(1.0))
         .child(
-            button(&dialog.confirm_label, t).on_press(|st: &mut AppState| {
-                if let Some(dialog) = st.confirm_dialog.take() {
-                    match dialog.action {
-                        super::state::ConfirmAction::DeletePod { namespace, name } => {
-                            st.dispatch(super::state::UiEvent::DeletePod { namespace, name });
-                        }
-                        super::state::ConfirmAction::RestartDeployment { namespace, name } => {
-                            st.dispatch(super::state::UiEvent::RestartDeployment {
+            button(&dialog.confirm_label, t)
+                .key("confirm-action")
+                .on_press(|st: &mut AppState| {
+                    if let Some(dialog) = st.confirm_dialog.take() {
+                        match dialog.action {
+                            super::state::ConfirmAction::DeletePod { namespace, name } => {
+                                st.dispatch(super::state::UiEvent::DeletePod { namespace, name });
+                            }
+                            super::state::ConfirmAction::RestartDeployment { namespace, name } => {
+                                st.dispatch(super::state::UiEvent::RestartDeployment {
+                                    namespace,
+                                    name,
+                                });
+                            }
+                            super::state::ConfirmAction::DeleteDeployment { namespace, name } => {
+                                st.dispatch(super::state::UiEvent::DeleteDeployment {
+                                    namespace,
+                                    name,
+                                });
+                            }
+                            super::state::ConfirmAction::CordonNode { name } => {
+                                st.dispatch(super::state::UiEvent::CordonNode { name });
+                            }
+                            super::state::ConfirmAction::UncordonNode { name } => {
+                                st.dispatch(super::state::UiEvent::UncordonNode { name });
+                            }
+                            super::state::ConfirmAction::DeleteNamespace { name } => {
+                                st.dispatch(super::state::UiEvent::DeleteNamespace { name });
+                            }
+                            super::state::ConfirmAction::DeleteResource {
+                                kind,
                                 namespace,
                                 name,
-                            });
-                        }
-                        super::state::ConfirmAction::DeleteDeployment { namespace, name } => {
-                            st.dispatch(super::state::UiEvent::DeleteDeployment {
-                                namespace,
-                                name,
-                            });
-                        }
-                        super::state::ConfirmAction::CordonNode { name } => {
-                            st.dispatch(super::state::UiEvent::CordonNode { name });
-                        }
-                        super::state::ConfirmAction::UncordonNode { name } => {
-                            st.dispatch(super::state::UiEvent::UncordonNode { name });
-                        }
-                        super::state::ConfirmAction::DeleteNamespace { name } => {
-                            st.dispatch(super::state::UiEvent::DeleteNamespace { name });
+                            } => {
+                                st.dispatch(super::state::UiEvent::DeleteResource {
+                                    kind,
+                                    namespace,
+                                    name,
+                                });
+                            }
                         }
                     }
-                }
-            }),
+                }),
         )
         .child(
             button(&dialog.cancel_label, t).on_press(|st: &mut AppState| {

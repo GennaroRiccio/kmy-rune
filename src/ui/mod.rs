@@ -2,6 +2,7 @@
 
 pub mod bridge;
 pub mod components;
+pub mod sessions;
 pub mod state;
 pub mod theme;
 pub mod views;
@@ -49,6 +50,7 @@ pub fn run(
     let _runtime = runtime;
     rune::run(AppSpec {
         poll: Some(poll),
+        on_key: Some(state::global_key),
         // Ship Inter and IBM Plex Mono with the binary so the typography matches
         // the design system instead of depending on system fonts.
         fonts: rune_theme_opencode::FONTS,
@@ -61,7 +63,8 @@ pub fn run(
 
 /// Build the UI state once, before the first frame.
 fn init_state() -> AppState {
-    let backend = bridge::backend();
+    let connection = bridge::initial();
+    let backend = connection.backend;
     // A theme chosen at runtime wins over the config file.
     let dark = match crate::config::load_theme_preference() {
         Some(ThemeMode::Light) => false,
@@ -72,8 +75,8 @@ fn init_state() -> AppState {
         backend.kube.clone(),
         backend.metrics.clone(),
         backend.alerts.clone(),
-        bridge::take_update_receiver(),
-        bridge::command_sender(),
+        connection.updates,
+        connection.commands,
         dark,
     );
     state.app_title = crate::config::format_title_with_version(&backend.config.ui.window_title);
@@ -92,6 +95,7 @@ fn init_state() -> AppState {
 /// without it, nothing would run until the next pointer move.
 fn poll(state: &mut AppState, _clock: f64, tx: &mut Tx) -> bool {
     let mut changed = state.drain_updates();
+    changed |= state.tools.poll();
 
     // Toasts expire on their own; a changed count is a visible change.
     let toasts_before = state.toasts.len();
@@ -106,6 +110,12 @@ fn poll(state: &mut AppState, _clock: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
 
-    tx.wake_after(Duration::from_millis(300));
+    tx.wake_after(Duration::from_millis(
+        if state.tools.terminal.is_some() && state.active_tab == state::NavTab::Connections {
+            33
+        } else {
+            300
+        },
+    ));
     changed
 }

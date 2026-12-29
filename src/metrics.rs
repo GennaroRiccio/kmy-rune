@@ -283,7 +283,11 @@ impl MetricsCollector {
 
 /// Parse CPU string like "123m" (millicores) or "2" (cores) into millicores.
 fn parse_cpu(s: &str) -> u64 {
-    if let Some(m) = s.strip_suffix('m') {
+    if let Some(n) = s.strip_suffix('n') {
+        n.parse::<u64>().unwrap_or(0).div_ceil(1_000_000)
+    } else if let Some(u) = s.strip_suffix('u') {
+        u.parse::<u64>().unwrap_or(0).div_ceil(1_000)
+    } else if let Some(m) = s.strip_suffix('m') {
         m.parse().unwrap_or(0)
     } else {
         s.parse::<f64>().map(|c| (c * 1000.0) as u64).unwrap_or(0)
@@ -291,7 +295,7 @@ fn parse_cpu(s: &str) -> u64 {
 }
 
 /// Parse memory string like "512Mi", "1Gi", "1024Ki" into bytes.
-fn parse_memory(s: &str) -> u64 {
+pub(crate) fn parse_memory(s: &str) -> u64 {
     if let Some(v) = s.strip_suffix("Ki") {
         v.parse::<u64>().unwrap_or(0) * 1024
     } else if let Some(v) = s.strip_suffix("Mi") {
@@ -316,6 +320,8 @@ mod tests {
     #[test]
     fn test_parse_cpu() {
         assert_eq!(parse_cpu("500m"), 500);
+        assert_eq!(parse_cpu("123000000n"), 123);
+        assert_eq!(parse_cpu("50200u"), 51);
         assert_eq!(parse_cpu("2"), 2000);
         assert_eq!(parse_cpu("0"), 0);
     }

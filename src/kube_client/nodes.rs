@@ -36,6 +36,18 @@ pub enum NodeStatus {
     SchedulingDisabled,
 }
 
+/// Full details for the node inspector.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeDetail {
+    pub summary: NodeSummary,
+    pub uid: Option<String>,
+    pub allocatable: Vec<(String, String)>,
+    pub taints: Vec<String>,
+    pub labels: std::collections::BTreeMap<String, String>,
+    pub annotations: std::collections::BTreeMap<String, String>,
+    pub yaml: String,
+}
+
 /// Node condition.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeCondition {
@@ -55,6 +67,60 @@ impl KubeClient {
         let summaries = nodes.items.into_iter().map(node_to_summary).collect();
 
         Ok(summaries)
+    }
+
+    /// Fetch one node, including its manifest and scheduling details.
+    #[instrument(skip(self))]
+    pub async fn get_node_detail(&self, name: &str) -> Result<NodeDetail> {
+        let api: Api<Node> = Api::all(self.client().clone());
+        let mut node = api.get(name).await.map_err(Error::from)?;
+        let summary = node_to_summary(node.clone());
+        let uid = node.metadata.uid.clone();
+        let mut allocatable = node
+            .status
+            .as_ref()
+            .and_then(|s| s.allocatable.as_ref())
+            .map(|a| {
+                a.iter()
+                    .map(|(k, v)| (k.clone(), v.0.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        allocatable.sort_by(|a, b| a.0.cmp(&b.0));
+        let taints = node
+            .spec
+            .as_ref()
+            .and_then(|s| s.taints.as_ref())
+            .map(|ts| {
+                ts.iter()
+                    .map(|t| {
+                        format!(
+                            "{}={}:{}",
+                            t.key,
+                            t.value.clone().unwrap_or_default(),
+                            t.effect
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let labels = node.labels().clone();
+        let annotations = node.annotations().clone();
+        node.metadata.managed_fields = None;
+        if let Some(a) = &mut node.metadata.annotations {
+            a.remove("kubectl.kubernetes.io/last-applied-configuration");
+        }
+        let yaml =
+            serde_yaml::to_string(&node).unwrap_or_else(|e| format!("# manifest unavailable: {e}"));
+        Ok(NodeDetail {
+            summary,
+            uid,
+            allocatable,
+            taints,
+            labels,
+            annotations,
+            yaml,
+        })
     }
 
     /// Cordon a node (mark as unschedulable).
@@ -86,7 +152,7 @@ impl KubeClient {
     }
 }
 
-fn node_to_summary(node: Node) -> NodeSummary {
+pub(crate) fn node_to_summary(node: Node) -> NodeSummary {
     let name = node.name_any();
 
     let spec = node.spec.as_ref();

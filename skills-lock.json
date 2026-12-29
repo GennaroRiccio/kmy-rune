@@ -1,0 +1,13 @@
+{
+  "skills": {
+    "keep-the-why": {
+      "commit": "2771046616a3c6bcd62916ed072f71feb5afd222",
+      "computedHash": "6a170988e106d80c0c80535b8fb83458e4adaf46c308024ce081914788e72d41",
+      "ref": "v0.20.3",
+      "skillPath": "skills/keep-the-why/SKILL.md",
+      "source": "oliver-zehentleitner/keep-the-why",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

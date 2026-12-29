@@ -14,6 +14,11 @@ first request is about, load the skill: in OpenCode, invoke the
 Kubernetes cluster management GUI: Rust backend (`kube-rs`) + Rune native UI framework.
 Single binary+lib crate, Rust **edition 2024**. Entry: `src/main.rs` → `kmy_rune::run(AppConfig)`.
 
+## Versioning
+- New features: minor bump (for example, `1.0.0 → 1.1.0`).
+- Bug fixes only: patch bump (`1.1.0 → 1.1.1`).
+- Incompatible changes: major bump (`2.0.0`).
+
 ## Commands
 | Task | Command |
 |------|---------|

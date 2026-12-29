@@ -2,13 +2,16 @@
 
 use rune::tok::{self, type_};
 use rune::{El, col, el, row, text};
+use rune_kit::{Menu, MenuItem};
 
 use crate::kube_client::pods::{PodContainerDetail, PodDetail, PodPhase, PodSummary};
 use crate::ui::components::{
-    age, button, cell, cell_muted, detail_panel, empty, pill, section_title, table_header_with_gap,
+    age, button, cell, cell_muted, empty, pill, section_title, table_header_with_gap,
 };
-use crate::ui::state::{AppState, ConfirmAction, ConfirmDialogState, NavTab};
+use crate::ui::state::{AppState, ConfirmAction, ConfirmDialogState, InspectorTab, NavTab};
 use crate::ui::theme;
+
+use super::inspector;
 #[derive(Clone, Copy)]
 struct PodColumns {
     name: f32,
@@ -24,15 +27,15 @@ struct PodColumns {
 
 impl PodColumns {
     const FULL: Self = Self {
-        name: 260.0,
-        namespace: Some(150.0),
-        status: 150.0,
-        ready: 70.0,
-        restarts: 70.0,
-        node: 150.0,
-        age: 70.0,
-        actions: 200.0,
-        gap: tok::space::S3,
+        name: 190.0,
+        namespace: Some(100.0),
+        status: 98.0,
+        ready: 62.0,
+        restarts: 55.0,
+        node: 100.0,
+        age: 56.0,
+        actions: 95.0,
+        gap: tok::space::S2,
     };
 
     const COMPACT: Self = Self {
@@ -43,20 +46,39 @@ impl PodColumns {
         restarts: 65.0,
         node: 125.0,
         age: 50.0,
-        actions: 190.0,
+        actions: 95.0,
         gap: tok::space::S2,
     };
 }
 
 pub fn view(s: &AppState, t: &tok::Theme) -> El {
+    let inventory = pod_inventory(s, t);
+    match pod_detail_panel(s, t) {
+        Some(panel) => inspector::layout(s, t, inventory, panel),
+        None => inventory,
+    }
+}
+
+fn pod_inventory(s: &AppState, t: &tok::Theme) -> El {
     let filtered: Vec<&PodSummary> = s.filtered_pods().collect();
     let total = s.pods.len();
     let shown = filtered.len();
 
+    let status = &s.pod_list_status;
+    let error = status.error_message("pods");
+    let empty_message = if !status.loaded {
+        "Loading pods…"
+    } else if total == 0 {
+        "No pods in the cluster."
+    } else {
+        "No pods match the namespace or search."
+    };
     let mut view = col()
         .w_full()
         .h_full()
         .min_h(0.0)
+        .min_w(0.0)
+        .gap(tok::space::S2)
         .child(
             row()
                 .w_full()
@@ -69,26 +91,29 @@ pub fn view(s: &AppState, t: &tok::Theme) -> El {
                         .color(t.text_secondary),
                 )
                 .child(el().grow(1.0)),
-        )
-        .child(pod_table(
-            filtered,
-            true,
-            true,
-            "No pods visible with the current credentials.",
-            t,
-        ));
-
-    if let Some(panel) = pod_detail_panel(s, t) {
-        view = view.child(panel);
+        );
+    if let Some(error) = error {
+        if filtered.is_empty() {
+            return view.child(empty(&error, t));
+        }
+        if status.loaded {
+            view = view.child(pill("Stale · showing the last pod list", theme::warn()));
+        }
+        view = view.child(
+            text(error)
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .truncate(),
+        );
     }
-    view
+    view.child(pod_table(filtered, true, true, empty_message, t))
 }
 
 /// Render a scrollable table of pods, optionally including the namespace column.
 ///
 /// The body is virtualised: a cluster with thousands of pods builds only the
 /// rows the viewport shows.
-/// `show_detail` adds the button that opens the describe/manifest panel;
+/// `show_detail` makes the row open the inspector;
 /// the Pods tab owns that panel, so embedded tables turn it off.
 pub(crate) fn pod_table(
     pods: Vec<&PodSummary>,
@@ -143,23 +168,36 @@ pub(crate) fn pod_table(
                             let row = &keys[index];
                             format!("{}/{}", row.namespace, row.name).into()
                         },
-                        move |_state: &AppState, index| {
-                            pod_row_data(&build[index], &cols, show_detail, &theme)
+                        move |state: &AppState, index| {
+                            pod_row_data(&build[index], &cols, show_detail, state, &theme)
                         },
                     ),
             )
     };
 
+    let min_table_width = headers.iter().map(|(_, width)| width).sum::<f32>()
+        + (headers.len() - 1) as f32 * cols.gap
+        + 2.0 * tok::space::S3
+        + 4.0;
     col()
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .child(table_header_with_gap(&headers, cols.gap, t))
-        .child(body)
+        .min_w(0.0)
+        .scroll_x()
+        .child(
+            col()
+                .w_full()
+                .min_w(min_table_width)
+                .h_full()
+                .min_h(0.0)
+                .child(table_header_with_gap(&headers, cols.gap, t))
+                .child(body),
+        )
 }
 
 /// Height of one pod row, used by the virtualised body.
-const POD_ROW_HEIGHT: f32 = 29.0;
+const POD_ROW_HEIGHT: f32 = 34.0;
 
 /// Everything a pod row shows, copied out of the summary so the virtualised
 /// row builder never borrows app state.
@@ -196,7 +234,13 @@ impl From<&PodSummary> for PodRowData {
     }
 }
 
-fn pod_row_data(item: &PodRowData, cols: &PodColumns, show_detail: bool, t: &tok::Theme) -> El {
+fn pod_row_data(
+    item: &PodRowData,
+    cols: &PodColumns,
+    show_detail: bool,
+    s: &AppState,
+    t: &tok::Theme,
+) -> El {
     let detail_namespace = item.namespace.clone();
     let detail_name = item.name.clone();
     let log_namespace = item.namespace.clone();
@@ -209,16 +253,29 @@ fn pod_row_data(item: &PodRowData, cols: &PodColumns, show_detail: bool, t: &tok
         .w_full()
         .gap(cols.gap)
         .px(tok::space::S3)
-        .py(6.0)
+        .h(POD_ROW_HEIGHT)
         .items_center()
         .hover_fill(t.hover)
         .child(
             // Shared element with the Logs header: pressing "Logs" makes the
             // pod name fly from this row into the log title.
             cell(&item.name, cols.name, t)
+                .key(format!("pod-name:{}:{}", item.namespace, item.name))
                 .matched(format!("pod-{}/{}", item.namespace, item.name))
                 .matched_motion(tok::motion::GLIDE),
         );
+    if show_detail {
+        if s.selected_pod_detail
+            .as_ref()
+            .is_some_and(|(ns, name)| ns == &item.namespace && name == &item.name)
+        {
+            line = line.fill(t.control_track);
+        }
+        line = line
+            .focusable(true)
+            .label(format!("Inspect {}", item.name))
+            .on_press(move |st: &mut AppState| st.open_pod_detail(&detail_namespace, &detail_name));
+    }
 
     if let Some(ns_w) = cols.namespace {
         line = line.child(cell_muted(&item.namespace, ns_w, t));
@@ -228,7 +285,7 @@ fn pod_row_data(item: &PodRowData, cols: &PodColumns, show_detail: bool, t: &tok
         el().w(cols.status)
             .child(pill(item.status_label, item.status_color)),
     )
-    .child(cell_muted(&item.ready, cols.ready, t))
+    .child(readiness(&item.ready, cols.ready, t))
     .child(cell_muted(&item.restarts, cols.restarts, t))
     .child(cell_muted(&item.node, cols.node, t))
     .child(cell_muted(age(item.age_secs), cols.age, t))
@@ -236,31 +293,86 @@ fn pod_row_data(item: &PodRowData, cols: &PodColumns, show_detail: bool, t: &tok
         row()
             .w(cols.actions)
             .gap(tok::space::S2)
-            .child(if show_detail {
-                button("Detail", t).on_press(move |st: &mut AppState| {
-                    st.open_pod_detail(&detail_namespace, &detail_name);
-                })
-            } else {
-                el()
-            })
             .child(button("Logs", t).on_press(move |st: &mut AppState| {
                 st.selected_pod = Some(format!("{log_namespace}/{log_name}"));
                 st.active_tab = NavTab::Logs;
                 st.follow_container(container.clone());
             }))
-            .child(button("Delete", t).on_press(move |st: &mut AppState| {
+            .child({
+                let key = format!("pod-actions:{}:{}", item.namespace, item.name);
+                button("⋯", t)
+                    .key(&key)
+                    .label(format!("Actions for {}", item.name))
+                    .on_press_tx(move |st: &mut AppState, tx| {
+                        st.ns_menu_open = false;
+                        let namespace = delete_namespace.clone();
+                        let name = delete_name.clone();
+                        tx.read_layout(key.clone(), move |st: &mut AppState, rect, _| {
+                            if let Some([x, y, _, h]) = rect {
+                                st.pod_menu = Some((namespace, name, x, y + h));
+                            }
+                        });
+                    })
+            }),
+    )
+}
+
+fn readiness(value: &str, width: f32, t: &tok::Theme) -> El {
+    let fraction = value
+        .split_once('/')
+        .and_then(|(ready, total)| {
+            Some(ready.parse::<u32>().ok()? as f32 / total.parse::<u32>().ok()?.max(1) as f32)
+        })
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0);
+    let track = width - 10.0;
+    col()
+        .w(width)
+        .gap(2.0)
+        .child(text(value).font(type_::LABEL).color(t.text_secondary))
+        .child(
+            el().size(track, 3.0)
+                .radius(1.5)
+                .fill(t.control_track)
+                .child(
+                    el().size(track * fraction, 3.0)
+                        .radius(1.5)
+                        .fill(if fraction == 1.0 {
+                            theme::good()
+                        } else {
+                            theme::warn()
+                        }),
+                ),
+        )
+}
+
+pub(super) fn action_menu(s: &AppState) -> Vec<El> {
+    let Some((namespace, name, x, y)) = s.pod_menu.clone() else {
+        return Vec::new();
+    };
+    let mut layer = Vec::new();
+    Menu::new("pod-actions-menu")
+        .label("Pod actions")
+        .at(x, y)
+        .open(true)
+        .item(
+            MenuItem::new("Delete pod…").on_select(move |st: &mut AppState| {
+                st.pod_menu = None;
                 st.confirm_dialog = Some(ConfirmDialogState {
                     title: "Delete pod".to_string(),
-                    message: format!("{delete_namespace}/{delete_name}"),
+                    message: format!("{namespace}/{name}"),
                     confirm_label: "Delete".to_string(),
                     cancel_label: "Cancel".to_string(),
                     action: ConfirmAction::DeletePod {
-                        namespace: delete_namespace.clone(),
-                        name: delete_name.clone(),
+                        namespace: namespace.clone(),
+                        name: name.clone(),
                     },
                 });
-            })),
-    )
+            }),
+        )
+        .on_close(|st: &mut AppState| st.pod_menu = None)
+        .build(rune_theme_opencode::kit(s.dark), &mut layer);
+    layer
 }
 
 fn status(status: &PodPhase) -> (&'static str, rune::Color) {
@@ -274,15 +386,15 @@ fn status(status: &PodPhase) -> (&'static str, rune::Color) {
     }
 }
 
-/// The describe/manifest panel shown under the pod table.
+/// A split-pane inspector on wide windows and a dedicated page on narrow ones.
 fn pod_detail_panel(s: &AppState, t: &tok::Theme) -> Option<El> {
     let (namespace, name) = s.selected_pod_detail.as_ref()?;
 
-    let mut header = row().w_full().items_center().gap(tok::space::S3).child(
-        text(format!("{namespace}/{name}"))
-            .font(type_::SECTION)
-            .color(t.text),
-    );
+    let mut header = row()
+        .w_full()
+        .items_center()
+        .gap(tok::space::S3)
+        .child(text("Pod inspector").font(type_::SECTION).color(t.text));
 
     if let Some(detail) = &s.pod_detail {
         let (label, color) = status(&detail.phase);
@@ -293,53 +405,91 @@ fn pod_detail_panel(s: &AppState, t: &tok::Theme) -> Option<El> {
 
     header = header
         .child(el().grow(1.0))
-        .child(
-            toggle("Describe", !s.pod_detail_manifest, t)
-                .on_press(|st: &mut AppState| st.pod_detail_manifest = false),
-        )
-        .child(
-            toggle("Manifest", s.pod_detail_manifest, t)
-                .on_press(|st: &mut AppState| st.pod_detail_manifest = true),
-        )
         .child(button("Close", t).on_press(|st: &mut AppState| st.close_pod_detail()));
 
-    let body = if s.pod_detail_loading && s.pod_detail.is_none() {
-        el().grow(1.0)
-            .min_h(0.0)
-            .padding(tok::space::S3)
-            .child(text("Loading…").font(type_::BODY).color(t.text_secondary))
+    use InspectorTab::*;
+    let tabs = [
+        (Describe, "Describe"),
+        (Manifest, "Manifest"),
+        (Events, "Events"),
+    ]
+    .into_iter()
+    .fold(
+        row().w_full().flex_wrap().gap(tok::space::S2),
+        |row, (tab, label)| {
+            row.child(
+                inspector::toggle(label, s.pod_inspector_tab == tab, t)
+                    .on_press(move |st: &mut AppState| st.pod_inspector_tab = tab),
+            )
+        },
+    );
+    let body = if s.pod_detail_loading {
+        empty("Loading pod details…", t)
+    } else if let Some(error) = &s.pod_detail_error {
+        let namespace = namespace.clone();
+        let name = name.clone();
+        col()
+            .w_full()
+            .gap(tok::space::S2)
+            .child(
+                text(error)
+                    .font(type_::BODY)
+                    .color(t.text_secondary)
+                    .w_full(),
+            )
+            .child(
+                button("Retry", t)
+                    .on_press(move |st: &mut AppState| st.open_pod_detail(&namespace, &name)),
+            )
     } else if let Some(detail) = &s.pod_detail {
-        if s.pod_detail_manifest {
-            manifest_view(detail, t)
-        } else {
-            describe_view(detail, t)
+        match s.pod_inspector_tab {
+            Describe => describe_view(detail, t),
+            Manifest => super::manifest::panel(
+                crate::kube_client::manifest::EditableKind::Pod,
+                namespace,
+                name,
+                &detail.yaml,
+                t,
+            ),
+            Events => inspector::events(
+                s,
+                &detail.namespace,
+                &format!("Pod/{}", detail.name),
+                (!detail.uid.is_empty()).then_some(detail.uid.as_str()),
+                "No recent events for this pod.",
+                t,
+            ),
         }
     } else {
         el().grow(1.0).min_h(0.0)
     };
 
-    Some(detail_panel(
+    Some(
         col()
-            .w_full()
-            .h(320.0)
+            .key("pod-inspector")
+            .h_full()
+            .min_h(0.0)
+            .min_w(0.0)
             .gap(tok::space::S2)
             .padding(tok::space::S3)
             .radius(tok::radius::SM)
             .fill(t.card)
             .border(1.0, t.card_border)
             .child(header)
+            .child(text(name).font(type_::TITLE).color(t.text).w_full())
+            .child(
+                text(namespace)
+                    .font(type_::LABEL)
+                    .color(t.text_secondary)
+                    .w_full(),
+            )
+            .child(
+                tabs.child(button("Terminal & ports", t).on_press(|st: &mut AppState| {
+                    super::connections::select_pod(st);
+                })),
+            )
             .child(body),
-    ))
-}
-
-/// A button that reads as selected while its view is the one on screen.
-fn toggle(label: &str, active: bool, t: &tok::Theme) -> El {
-    let toggle = button(label, t);
-    if active {
-        toggle.fill(t.control_track).border(1.0, t.text_secondary)
-    } else {
-        toggle
-    }
+    )
 }
 
 fn describe_view(detail: &PodDetail, t: &tok::Theme) -> El {
@@ -375,22 +525,33 @@ fn describe_view(detail: &PodDetail, t: &tok::Theme) -> El {
                 "False" => theme::bad(),
                 _ => theme::warn(),
             };
-            let mut line = row()
-                .w_full()
-                .gap(tok::space::S3)
-                .items_center()
-                .child(cell(&condition.condition_type, 150.0, t))
-                .child(el().w(60.0).child(pill(&condition.status, color)));
+            let mut line = col().w_full().gap(tok::space::S1).child(
+                row()
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(tok::space::S2)
+                    .child(
+                        text(&condition.condition_type)
+                            .font(type_::BODY)
+                            .color(t.text),
+                    )
+                    .child(pill(&condition.status, color)),
+            );
             if let Some(reason) = &condition.reason {
-                line = line.child(cell_muted(reason, 150.0, t));
+                line = line.child(
+                    text(reason)
+                        .font(type_::LABEL)
+                        .color(t.text_secondary)
+                        .w_full(),
+                );
             }
             if let Some(message) = &condition.message {
                 line = line.child(
                     text(message.clone())
                         .font(type_::LABEL)
                         .color(t.text_secondary)
-                        .grow(1.0)
-                        .truncate(),
+                        .w_full(),
                 );
             }
             body = body.child(line);
@@ -449,17 +610,19 @@ fn container_block(container: &PodContainerDetail, t: &tok::Theme) -> El {
         .child(
             row()
                 .w_full()
+                .flex_wrap()
                 .items_center()
-                .gap(tok::space::S3)
+                .gap(tok::space::S2)
                 .child(text(container.name.clone()).font(type_::BODY).color(t.text))
                 .child(pill(&container.state, ready))
-                .child(cell_muted(
-                    format!("{} restarts", container.restarts),
-                    110.0,
-                    t,
-                ))
-                .child(el().grow(1.0))
-                .child(cell_muted(format!("{} env", container.env_count), 70.0, t)),
+                .child(
+                    text(format!(
+                        "{} restarts · {} env",
+                        container.restarts, container.env_count
+                    ))
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+                ),
         )
         .child(
             text(container.image.clone())
@@ -485,29 +648,6 @@ fn container_block(container: &PodContainerDetail, t: &tok::Theme) -> El {
     block
 }
 
-fn manifest_view(detail: &PodDetail, t: &tok::Theme) -> El {
-    let mut code = col()
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .gap(0.0)
-        .scroll(rune::ScrollSpec::default())
-        .padding(tok::space::S2)
-        .radius(tok::radius::SM)
-        .fill(t.control_track);
-
-    for line in detail.yaml.lines() {
-        // An empty text element collapses; a space keeps blank YAML lines.
-        let line = if line.is_empty() { " " } else { line };
-        code = code.child(
-            text(line.to_string())
-                .font(type_::MONO_CAPTION)
-                .color(t.text),
-        );
-    }
-    code
-}
-
 /// "label  value" on one line, the value allowed to wrap.
 fn kv(label: &str, value: String, t: &tok::Theme) -> El {
     row()
@@ -519,7 +659,14 @@ fn kv(label: &str, value: String, t: &tok::Theme) -> El {
                 .color(t.text_secondary)
                 .w(120.0),
         )
-        .child(text(value).font(type_::BODY).color(t.text).grow(1.0))
+        .child(
+            text(value)
+                .font(type_::BODY)
+                .color(t.text)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+        )
 }
 
 /// Same as kv but inside a container block, where labels are narrower.
@@ -533,7 +680,14 @@ fn detail_line(label: &str, value: String, t: &tok::Theme) -> El {
                 .color(t.text_secondary)
                 .w(80.0),
         )
-        .child(text(value).font(type_::LABEL).color(t.text).grow(1.0))
+        .child(
+            text(value)
+                .font(type_::LABEL)
+                .color(t.text)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+        )
 }
 
 fn join_map(map: &std::collections::BTreeMap<String, String>) -> String {

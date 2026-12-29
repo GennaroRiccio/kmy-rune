@@ -1,7 +1,7 @@
 //! Small reusable Rune element builders shared by the views.
 
 use rune::tok::{self, type_};
-use rune::{Color, Edge, El, SpringPair, Transition, el, row, text};
+use rune::{Color, Edge, El, SpringPair, Transition, col, el, row, text};
 
 /// A coloured status pill.
 pub fn pill(label: &str, color: Color) -> El {
@@ -102,7 +102,8 @@ pub fn empty(message: &str, t: &tok::Theme) -> El {
 
 /// A card surface with padding and a hairline border.
 pub fn card(t: &tok::Theme) -> El {
-    el().padding(tok::space::S3)
+    col()
+        .padding(tok::space::S3)
         .gap(tok::space::S2)
         .radius(tok::radius::LG)
         .fill(t.card)

@@ -28,8 +28,10 @@ pub fn run(config: AppConfig) -> Result<()> {
         .enable_all()
         .build()?;
 
-    let kube_client =
-        Arc::new(runtime.block_on(KubeClient::new(config.kubernetes.kubeconfig_path.clone()))?);
+    let kube_client = Arc::new(runtime.block_on(KubeClient::for_context(
+        config.kubeconfig_path(),
+        config.kubernetes.context.as_deref(),
+    ))?);
     let metrics_collector = Arc::new(MetricsCollector::new(kube_client.clone()));
     let alerts = Arc::new(alerting::AlertManager::new(config.alerting.clone()));
 

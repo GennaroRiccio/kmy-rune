@@ -4,6 +4,7 @@ README, for what Keep the Why actually is.
 
 <!-- keep-the-why:config -->
 - id: d625bba0-c506-4485-a158-8de664bfe03d---kmy-rune
+- canonical: https://github.com/GennaroRiccio/kmy-rune
 - context: `context/`
 - init: complete
 - context-schema: 0.20.3

@@ -21,6 +21,16 @@ pub struct ServiceSummary {
     pub age_secs: i64,
 }
 
+/// Full details for the service inspector.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceDetail {
+    pub summary: ServiceSummary,
+    pub uid: Option<String>,
+    pub labels: std::collections::BTreeMap<String, String>,
+    pub annotations: std::collections::BTreeMap<String, String>,
+    pub yaml: String,
+}
+
 /// Service port mapping.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServicePort {
@@ -54,6 +64,30 @@ impl KubeClient {
         Ok(items.into_iter().map(service_to_summary).collect())
     }
 
+    /// Fetch one Service, including its manifest.
+    #[instrument(skip(self))]
+    pub async fn get_service_detail(&self, namespace: &str, name: &str) -> Result<ServiceDetail> {
+        let api: Api<Service> = Api::namespaced(self.client().clone(), namespace);
+        let mut service = api.get(name).await.map_err(Error::from)?;
+        let summary = service_to_summary(service.clone());
+        let uid = service.metadata.uid.clone();
+        let labels = service.labels().clone();
+        let annotations = service.annotations().clone();
+        service.metadata.managed_fields = None;
+        if let Some(a) = &mut service.metadata.annotations {
+            a.remove("kubectl.kubernetes.io/last-applied-configuration");
+        }
+        let yaml = serde_yaml::to_string(&service)
+            .unwrap_or_else(|e| format!("# manifest unavailable: {e}"));
+        Ok(ServiceDetail {
+            summary,
+            uid,
+            labels,
+            annotations,
+            yaml,
+        })
+    }
+
     /// List all namespaces.
     #[instrument(skip(self))]
     pub async fn list_namespaces(&self) -> Result<Vec<String>> {
@@ -62,7 +96,7 @@ impl KubeClient {
     }
 }
 
-fn service_to_summary(svc: Service) -> ServiceSummary {
+pub(crate) fn service_to_summary(svc: Service) -> ServiceSummary {
     let name = svc.name_any();
     let namespace = svc.namespace().unwrap_or_default();
 

@@ -197,7 +197,7 @@ impl KubeClient {
     }
 }
 
-fn pod_to_summary(pod: Pod) -> PodSummary {
+pub(crate) fn pod_to_summary(pod: Pod) -> PodSummary {
     let name = pod.name_any();
     let namespace = pod.namespace().unwrap_or_default();
     let labels = pod.labels().clone();

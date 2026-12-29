@@ -1,8 +1,7 @@
 //! Bridge between Rune's single-threaded UI loop and the tokio worker.
 //!
-//! Rune calls `AppSpec::init` (a plain `fn`) and `AppSpec::poll` (a plain
-//! `fn`), so the handles they need live in process-wide statics installed
-//! once by [`install`] before the window opens.
+//! Only the initial connection is handed to Rune via a static. Each subsequent
+//! connection gets independent channels and a fresh set of background tasks.
 //!
 //! Data flows one way through a `std::sync::mpsc` channel: the worker sends
 //! [`Update`] values and the UI drains them in `poll`, which keeps the UI
@@ -19,16 +18,21 @@ use crate::alerting::{Alert, AlertManager};
 use crate::config::AppConfig;
 use crate::kube_client::{
     KubeClient,
-    deployments::DeploymentSummary,
+    deployments::{DeploymentDetail, DeploymentSummary},
     events::EventSummary,
     gateway::{GatewaySummary, HttpRouteSummary},
     logs::LogLine,
+    namespaces::NamespaceDetail,
     namespaces::NamespaceSummary,
     networking::{EndpointSummary, IngressSummary},
     networkpolicies::NetworkPolicySummary,
-    nodes::NodeSummary,
+    nodes::{NodeDetail, NodeSummary},
     pods::{PodDetail, PodSummary},
-    services::ServiceSummary,
+    resources::{
+        ConfigMapSummary, CronJobSummary, DaemonSetSummary, JobSummary, SecretSummary,
+        StatefulSetSummary,
+    },
+    services::{ServiceDetail, ServiceSummary},
     volumes::PvSummary,
     volumes::PvcSummary,
 };
@@ -36,17 +40,43 @@ use crate::metrics::{MetricsCollector, MetricsSnapshot};
 
 use super::state::UiEvent;
 use crate::error::Error;
+mod watch;
 
 /// A batch of cluster data produced by the background worker.
 #[derive(Debug)]
 pub enum Update {
+    Connected(Box<Connection>),
+    SwitchFailed(String),
     Loading(bool),
+    ListFailed(super::state::NavTab, Error),
     Error(String),
     Namespaces(Vec<NamespaceSummary>),
     Nodes(Vec<NodeSummary>),
     Pods(Vec<PodSummary>),
     Deployments(Vec<DeploymentSummary>),
+    DeploymentDetail {
+        request: u64,
+        detail: Result<Box<DeploymentDetail>, Error>,
+    },
     Services(Vec<ServiceSummary>),
+    ConfigMaps(Vec<ConfigMapSummary>),
+    Secrets(Vec<SecretSummary>),
+    StatefulSets(Vec<StatefulSetSummary>),
+    DaemonSets(Vec<DaemonSetSummary>),
+    Jobs(Vec<JobSummary>),
+    CronJobs(Vec<CronJobSummary>),
+    NodeDetail {
+        request: u64,
+        detail: Result<Box<NodeDetail>, Error>,
+    },
+    ServiceDetail {
+        request: u64,
+        detail: Result<Box<ServiceDetail>, Error>,
+    },
+    NamespaceDetail {
+        request: u64,
+        detail: Result<Box<NamespaceDetail>, Error>,
+    },
     Ingresses(Vec<IngressSummary>),
     Endpoints(Vec<EndpointSummary>),
     NetworkPolicies(Vec<NetworkPolicySummary>),
@@ -54,22 +84,31 @@ pub enum Update {
     GatewayApiSupported(bool),
     Gateways(Vec<GatewaySummary>),
     HttpRoutes(Vec<HttpRouteSummary>),
-    Volumes {
-        pvs: Vec<PvSummary>,
-        pvcs: Vec<PvcSummary>,
-    },
+    PersistentVolumes(Vec<PvSummary>),
+    Claims(Vec<PvcSummary>),
     Events(Vec<EventSummary>),
     Alerts(Vec<Alert>),
     Metrics(MetricsSnapshot),
     /// Describe data and manifest for the pod detail panel.
     PodDetail(Box<PodDetail>),
     /// That fetch failed (deleted pod, permissions, …).
-    PodDetailFailed(String),
-    /// A manifest failed to apply; carries the text so the editor can reopen.
-    ManifestError {
+    PodDetailFailed {
         namespace: String,
-        yaml: String,
+        name: String,
         message: String,
+    },
+    ManifestResult(Result<crate::kube_client::deployments::ManifestPreview, String>),
+    ManifestApplied,
+    ManifestForEdit {
+        request: u64,
+        result: Result<crate::kube_client::manifest::Snapshot, String>,
+    },
+    ManifestEditResult {
+        request: u64,
+        result: Result<crate::kube_client::manifest::ManifestEditPreview, String>,
+    },
+    ManifestEditApplied {
+        request: u64,
     },
     LogLines(Vec<LogLine>),
     LogStreamEnded,
@@ -91,160 +130,157 @@ pub struct Backend {
     pub config: AppConfig,
 }
 
-static BACKEND: OnceLock<Backend> = OnceLock::new();
-static UPDATES_TX: OnceLock<mpsc::Sender<Update>> = OnceLock::new();
-static UPDATES_RX: OnceLock<Mutex<Option<mpsc::Receiver<Update>>>> = OnceLock::new();
-static COMMANDS_TX: OnceLock<tokio_mpsc::UnboundedSender<UiEvent>> = OnceLock::new();
-/// Dropping this sender cancels the running log stream.
-static LOG_STREAM_CANCEL: OnceLock<tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>> =
-    OnceLock::new();
-/// Gateway API discovery: 0 = unknown, 1 = installed, 2 = absent.
-///
-/// Once the CRDs are known to be missing the API is not queried again, so a
-/// cluster without them costs nothing on every refresh.
-static GATEWAY_API: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static INITIAL: OnceLock<Mutex<Option<Connection>>> = OnceLock::new();
 
-/// Handles installed before the window opens.
-pub fn backend() -> &'static Backend {
-    BACKEND.get().expect("ui bridge installed before run()")
+pub struct Connection {
+    pub(super) backend: Arc<Backend>,
+    pub(super) updates: mpsc::Receiver<Update>,
+    pub(super) commands: tokio_mpsc::UnboundedSender<UiEvent>,
 }
 
-/// Sender used by UI handlers to queue a Kubernetes command.
-pub fn command_sender() -> tokio_mpsc::UnboundedSender<UiEvent> {
-    COMMANDS_TX
-        .get()
-        .expect("ui bridge installed before run()")
-        .clone()
-}
-
-/// Take the single receiver that the UI state owns.
-pub fn take_update_receiver() -> mpsc::Receiver<Update> {
-    UPDATES_RX
-        .get()
-        .expect("ui bridge installed before run()")
-        .lock()
-        .expect("update receiver lock poisoned")
-        .take()
-        .expect("update receiver taken twice")
-}
-
-fn send_update(update: Update) {
-    if let Some(tx) = UPDATES_TX.get() {
-        // A dropped receiver means the window closed; nothing left to do.
-        let _ = tx.send(update);
+impl std::fmt::Debug for Connection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Connection")
+            .field("context", &self.backend.kube.context)
+            .finish_non_exhaustive()
     }
 }
 
-fn stream_cancel_slot() -> &'static tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>> {
-    LOG_STREAM_CANCEL.get_or_init(|| tokio::sync::Mutex::new(None))
+pub(super) fn initial() -> Connection {
+    INITIAL
+        .get()
+        .expect("bridge installed")
+        .lock()
+        .expect("initial connection")
+        .take()
+        .expect("init runs once")
 }
 
-/// Stop the current log stream, if any.
-async fn cancel_log_stream() {
-    let mut slot = stream_cancel_slot().lock().await;
-    // Dropping the sender wakes the `select!` inside `stream_logs`.
-    let _ = slot.take();
+struct Worker {
+    backend: Arc<Backend>,
+    updates: mpsc::Sender<Update>,
+    commands: tokio_mpsc::UnboundedReceiver<UiEvent>,
 }
 
-/// Install the bridge and start the refresh worker on `handle`.
-///
-/// The receiver the UI state drains is taken later with
-/// [`take_update_receiver`] from `AppSpec::init`. Panics if called twice.
+fn channels(backend: Backend) -> (Connection, Worker) {
+    let backend = Arc::new(backend);
+    let (tx, updates) = mpsc::channel();
+    let (commands, rx) = tokio_mpsc::unbounded_channel();
+    (
+        Connection {
+            backend: backend.clone(),
+            updates,
+            commands,
+        },
+        Worker {
+            backend,
+            updates: tx,
+            commands: rx,
+        },
+    )
+}
+
+async fn connect(config: &AppConfig, context: &str) -> Result<Backend, Error> {
+    let timeout = Duration::from_secs(config.kubernetes.request_timeout_secs.max(1));
+    let kube = tokio::time::timeout(timeout, async {
+        let client = KubeClient::for_context(config.kubeconfig_path(), Some(context)).await?;
+        client.health_check().await?;
+        Ok::<_, Error>(Arc::new(client))
+    })
+    .await
+    .map_err(|_| Error::Internal("connection timed out".into()))??;
+    Ok(Backend {
+        metrics: Arc::new(MetricsCollector::new(kube.clone())),
+        alerts: Arc::new(AlertManager::new(config.alerting.clone())),
+        kube,
+        config: config.clone(),
+    })
+}
+
 pub fn install(backend: Backend, handle: &tokio::runtime::Handle) {
-    let (updates_tx, updates_rx) = mpsc::channel();
-    let (commands_tx, commands_rx) = tokio_mpsc::unbounded_channel();
-
-    UPDATES_TX
-        .set(updates_tx)
-        .unwrap_or_else(|_| panic!("ui bridge installed twice"));
-    UPDATES_RX
-        .set(Mutex::new(Some(updates_rx)))
-        .unwrap_or_else(|_| panic!("ui bridge installed twice"));
-    COMMANDS_TX
-        .set(commands_tx)
-        .unwrap_or_else(|_| panic!("ui bridge installed twice"));
-    BACKEND
-        .set(backend)
-        .unwrap_or_else(|_| panic!("ui bridge installed twice"));
-
-    spawn_worker(handle, commands_rx);
+    let (initial, worker) = channels(backend);
+    INITIAL
+        .set(Mutex::new(Some(initial)))
+        .expect("bridge installed twice");
+    handle.spawn(serve(worker));
 }
 
-fn spawn_worker(
-    handle: &tokio::runtime::Handle,
-    mut commands: tokio_mpsc::UnboundedReceiver<UiEvent>,
-) {
-    handle.spawn(async move {
-        refresh_all().await;
-
-        let refresh = backend().config.ui.refresh_interval_secs.max(5);
-        let mut ticker = tokio::time::interval(Duration::from_secs(refresh));
-        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-
-        loop {
-            tokio::select! {
-                _ = ticker.tick() => refresh_all().await,
-                command = commands.recv() => match command {
-                    Some(command) => { let _ = handle_command(command).await; },
-                    None => break,
-                },
+async fn serve(mut worker: Worker) {
+    'session: loop {
+        let period = Duration::from_secs(worker.backend.config.ui.refresh_interval_secs.max(5));
+        let (refresh, mut manual) = tokio::sync::broadcast::channel(16);
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut logs = tokio::task::JoinSet::new();
+        let inputs = watch::start(&refresh, period, &worker, &mut tasks);
+        let backend = worker.backend.clone();
+        let tx = worker.updates.clone();
+        tasks.spawn(async move {
+            let mut ticker = tokio::time::interval(period);
+            ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            let mut gateway_absent = false;
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {},
+                    signal = manual.recv() => match signal {
+                        Ok(watch::Refresh::Mutation) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        _ => {},
+                    },
+                }
+                refresh_samples(&backend, &tx, &inputs, &mut gateway_absent).await;
+            }
+        });
+        while let Some(command) = worker.commands.recv().await {
+            if let UiEvent::StartSession(job) = command {
+                while tasks.try_join_next().is_some() {}
+                tasks.spawn(job.run(worker.backend.kube.client().clone()));
+                continue;
+            }
+            if let UiEvent::SwitchContext(context) = command {
+                match connect(&worker.backend.config, &context).await {
+                    Ok(backend) => {
+                        let (connection, next) = channels(backend);
+                        logs.shutdown().await;
+                        tasks.shutdown().await;
+                        if worker
+                            .updates
+                            .send(Update::Connected(Box::new(connection)))
+                            .is_err()
+                        {
+                            return;
+                        }
+                        worker = next;
+                        continue 'session;
+                    }
+                    Err(error) => {
+                        let _ = worker
+                            .updates
+                            .send(Update::SwitchFailed(format!("{context}: {error}")));
+                    }
+                }
+            } else {
+                let _ = handle_command(command, &refresh, &worker, &mut logs).await;
             }
         }
-    });
+        return;
+    }
 }
 
-/// Fetch every resource list and push the results to the UI.
-pub async fn refresh_all() {
-    let backend = backend();
-    let kube = backend.kube.clone();
+/// Metrics and the optional dynamic Gateway API remain interval-based.
+async fn refresh_samples(
+    backend: &Backend,
+    tx: &mpsc::Sender<Update>,
+    inputs: &watch::Inputs,
+    gateway_absent: &mut bool,
+) {
+    let send_update = |u| {
+        let _ = tx.send(u);
+    };
 
     send_update(Update::Loading(true));
 
-    match kube.list_namespace_summaries().await {
-        Ok(namespaces) => send_update(Update::Namespaces(namespaces)),
-        Err(error) => send_update(Update::Error(format!("namespaces: {error}"))),
-    }
-    match kube.list_nodes().await {
-        Ok(nodes) => send_update(Update::Nodes(nodes)),
-        Err(error) => send_update(Update::Error(format!("nodes: {error}"))),
-    }
-    match kube.list_pods(None, None).await {
-        Ok(pods) => send_update(Update::Pods(pods)),
-        Err(error) => send_update(Update::Error(format!("pods: {error}"))),
-    }
-    match kube.list_deployments(None).await {
-        Ok(deployments) => send_update(Update::Deployments(deployments)),
-        Err(error) => send_update(Update::Error(format!("deployments: {error}"))),
-    }
-    match kube.list_services(None).await {
-        Ok(services) => send_update(Update::Services(services)),
-        Err(error) => send_update(Update::Error(format!("services: {error}"))),
-    }
-    match kube.list_ingresses().await {
-        Ok(ingresses) => send_update(Update::Ingresses(ingresses)),
-        Err(error) => send_update(Update::Error(format!("ingresses: {error}"))),
-    }
-    // EndpointSlices may be forbidden by a read-only role; a missing list only
-    // hides the diagnostics, so keep the error out of the banner.
-    match kube.list_endpoints().await {
-        Ok(endpoints) => send_update(Update::Endpoints(endpoints)),
-        Err(error) => tracing::warn!("endpoints: {error}"),
-    }
-    match kube.list_network_policies().await {
-        Ok(policies) => send_update(Update::NetworkPolicies(policies)),
-        Err(error) => send_update(Update::Error(format!("network policies: {error}"))),
-    }
-    refresh_gateway_api().await;
-    let pvs = kube.list_persistent_volumes().await;
-    let pvcs = kube.list_pvcs(None).await;
-    match (pvs, pvcs) {
-        (Ok(pvs), Ok(pvcs)) => send_update(Update::Volumes { pvs, pvcs }),
-        (Err(error), _) => send_update(Update::Error(format!("volumes: {error}"))),
-        (_, Err(error)) => send_update(Update::Error(format!("claims: {error}"))),
-    }
-    match kube.list_events(None).await {
-        Ok(events) => send_update(Update::Events(events)),
-        Err(error) => send_update(Update::Error(format!("events: {error}"))),
+    if !*gateway_absent {
+        refresh_gateway_api(&backend.kube, tx, gateway_absent).await;
     }
 
     backend.metrics.scrape_nodes().await;
@@ -253,7 +289,7 @@ pub async fn refresh_all() {
     backend.metrics.scrape_pods(None).await;
     send_update(Update::Metrics(backend.metrics.snapshot().await));
 
-    evaluate_alerts().await;
+    evaluate_alerts(backend, tx, inputs).await;
     send_update(Update::Loading(false));
 }
 
@@ -261,16 +297,12 @@ pub async fn refresh_all() {
 ///
 /// The API is optional: a 404 means the cluster has no Gateway API and the UI
 /// simply hides the tabs. Once that is known, later refreshes skip the call.
-async fn refresh_gateway_api() {
-    use std::sync::atomic::Ordering;
-
-    if GATEWAY_API.load(Ordering::Relaxed) == 2 {
-        return;
-    }
-    let kube = backend().kube.clone();
+async fn refresh_gateway_api(kube: &KubeClient, tx: &mpsc::Sender<Update>, absent: &mut bool) {
+    let send_update = |u| {
+        let _ = tx.send(u);
+    };
     match kube.list_gateways().await {
         Ok(Some(gateways)) => {
-            GATEWAY_API.store(1, Ordering::Relaxed);
             send_update(Update::GatewayApiSupported(true));
             send_update(Update::Gateways(gateways));
             match kube.list_http_routes().await {
@@ -280,7 +312,7 @@ async fn refresh_gateway_api() {
             }
         }
         Ok(None) => {
-            GATEWAY_API.store(2, Ordering::Relaxed);
+            *absent = true;
             send_update(Update::GatewayApiSupported(false));
         }
         // Forbidden is not "absent": a later refresh with better credentials
@@ -289,30 +321,37 @@ async fn refresh_gateway_api() {
     }
 }
 
-async fn evaluate_alerts() {
-    let backend = backend();
+async fn evaluate_alerts(backend: &Backend, tx: &mpsc::Sender<Update>, inputs: &watch::Inputs) {
     if !backend.config.alerting.enabled {
         return;
     }
 
-    let pods = backend.kube.list_pods(None, None).await.unwrap_or_default();
-    let nodes = backend.kube.list_nodes().await.unwrap_or_default();
-    let deployments = backend
-        .kube
-        .list_deployments(None)
-        .await
-        .unwrap_or_default();
+    let watch::AlertInputs {
+        pods,
+        nodes,
+        deployments,
+    } = inputs.lock().expect("alert inputs").clone();
 
     backend.alerts.evaluate(&pods, &nodes, &deployments).await;
-    send_update(Update::Alerts(backend.alerts.active_alerts().await));
+    let _ = tx.send(Update::Alerts(backend.alerts.active_alerts().await));
 }
 
-async fn handle_command(command: UiEvent) -> Result<String, Error> {
-    let backend = backend();
+async fn handle_command(
+    command: UiEvent,
+    refresh: &tokio::sync::broadcast::Sender<watch::Refresh>,
+    worker: &Worker,
+    logs: &mut tokio::task::JoinSet<()>,
+) -> Result<String, Error> {
+    let backend = &worker.backend;
+    let send_update = |u| {
+        let _ = worker.updates.send(u);
+    };
     let result = match command {
+        UiEvent::StartSession(_) => unreachable!("handled by session loop"),
+        UiEvent::SwitchContext(_) => unreachable!("handled by session loop"),
         UiEvent::RefreshAll => {
-            refresh_all().await;
-            Ok("refreshed".into())
+            let _ = refresh.send(watch::Refresh::Manual);
+            return Ok(String::new());
         }
         UiEvent::ScaleDeployment {
             namespace,
@@ -333,10 +372,54 @@ async fn handle_command(command: UiEvent) -> Result<String, Error> {
             .delete_deployment(&namespace, &name)
             .await
             .map(|()| format!("deleted {namespace}/{name}")),
+        UiEvent::LoadNodeDetail { request, name } => {
+            let detail = backend.kube.get_node_detail(&name).await;
+            send_update(Update::NodeDetail {
+                request,
+                detail: detail.map(Box::new),
+            });
+            return Ok(String::new());
+        }
+        UiEvent::LoadServiceDetail {
+            request,
+            namespace,
+            name,
+        } => {
+            let detail = backend.kube.get_service_detail(&namespace, &name).await;
+            send_update(Update::ServiceDetail {
+                request,
+                detail: detail.map(Box::new),
+            });
+            return Ok(String::new());
+        }
+        UiEvent::LoadNamespaceDetail { request, name } => {
+            let detail = backend.kube.get_namespace_detail(&name).await;
+            send_update(Update::NamespaceDetail {
+                request,
+                detail: detail.map(Box::new),
+            });
+            return Ok(String::new());
+        }
+        UiEvent::LoadDeploymentDetail {
+            request,
+            namespace,
+            name,
+        } => {
+            let detail = backend.kube.get_deployment_detail(&namespace, &name).await;
+            send_update(Update::DeploymentDetail {
+                request,
+                detail: detail.map(Box::new),
+            });
+            return Ok(String::new());
+        }
         UiEvent::LoadPodDetail { namespace, name } => {
             match backend.kube.get_pod_detail(&namespace, &name).await {
                 Ok(detail) => send_update(Update::PodDetail(Box::new(detail))),
-                Err(error) => send_update(Update::PodDetailFailed(error.to_string())),
+                Err(error) => send_update(Update::PodDetailFailed {
+                    namespace,
+                    name,
+                    message: error.to_string(),
+                }),
             }
             // Reading one pod does not change the lists.
             return Ok("".into());
@@ -366,22 +449,105 @@ async fn handle_command(command: UiEvent) -> Result<String, Error> {
             .delete_namespace(&name)
             .await
             .map(|()| format!("deleted namespace {name}")),
-        UiEvent::ApplyManifest { namespace, yaml } => {
-            match backend.kube.apply_deployment(&namespace, &yaml).await {
-                Ok(_) => Ok(format!("applied manifest in {namespace}")),
+        UiEvent::LoadManifestForEdit {
+            request,
+            kind,
+            namespace,
+            name,
+        } => {
+            let result = backend
+                .kube
+                .get_editable_manifest(kind, &namespace, &name)
+                .await;
+            send_update(Update::ManifestForEdit {
+                request,
+                result: result.map_err(|e| e.to_string()),
+            });
+            return Ok(String::new());
+        }
+        UiEvent::PreviewManifestEdit {
+            request,
+            kind,
+            namespace,
+            name,
+            original,
+            yaml,
+        } => {
+            let result = backend
+                .kube
+                .preview_manifest_edit(kind, &namespace, &name, &original, &yaml)
+                .await;
+            send_update(Update::ManifestEditResult {
+                request,
+                result: result.map_err(|e| e.to_string()),
+            });
+            return Ok(String::new());
+        }
+        UiEvent::PreviewManifestCreate {
+            request,
+            kind,
+            namespace,
+            yaml,
+        } => {
+            let result = backend
+                .kube
+                .preview_manifest_create(kind, &namespace, &yaml)
+                .await;
+            send_update(Update::ManifestEditResult {
+                request,
+                result: result.map_err(|e| e.to_string()),
+            });
+            return Ok(String::new());
+        }
+        UiEvent::DeleteResource {
+            kind,
+            namespace,
+            name,
+        } => backend
+            .kube
+            .delete_resource(kind, &namespace, &name)
+            .await
+            .map(|()| format!("deleted {} {namespace}/{name}", kind.label())),
+        UiEvent::ApplyManifestEdit { request, preview } => {
+            match backend.kube.apply_manifest_edit(preview).await {
+                Ok(resource) => {
+                    send_update(Update::ManifestEditApplied { request });
+                    Ok(format!(
+                        "{} {} {}/{}",
+                        if resource.creating {
+                            "created"
+                        } else {
+                            "updated"
+                        },
+                        resource.kind.label(),
+                        resource.namespace,
+                        resource.name
+                    ))
+                }
                 Err(error) => {
-                    // Hand the manifest back so the editor reopens with the
-                    // error inline instead of losing the user's text.
-                    tracing::warn!("apply failed in {namespace}: {error}");
-                    send_update(Update::ManifestError {
-                        namespace,
-                        yaml,
-                        message: error.to_string(),
+                    send_update(Update::ManifestEditResult {
+                        request,
+                        result: Err(error.to_string()),
                     });
-                    return Ok("".into());
+                    return Ok(String::new());
                 }
             }
         }
+        UiEvent::PreviewManifest { namespace, yaml } => {
+            let result = backend.kube.preview_deployment(&namespace, &yaml).await;
+            send_update(Update::ManifestResult(result.map_err(|e| e.to_string())));
+            return Ok(String::new());
+        }
+        UiEvent::ApplyManifest(preview) => match backend.kube.apply_preview(preview).await {
+            Ok(d) => {
+                send_update(Update::ManifestApplied);
+                Ok(format!("applied {}/{}", d.namespace, d.name))
+            }
+            Err(error) => {
+                send_update(Update::ManifestResult(Err(error.to_string())));
+                return Ok("".into());
+            }
+        },
         UiEvent::StreamLogs {
             namespace,
             pod,
@@ -390,8 +556,19 @@ async fn handle_command(command: UiEvent) -> Result<String, Error> {
         } => {
             // Stream in the background: the command loop must stay free to
             // handle StopLogStream (and a container switch) while following.
-            tokio::spawn(async move {
-                stream_logs(&namespace, &pod, container.as_deref(), previous).await;
+            logs.shutdown().await;
+            let backend = backend.clone();
+            let tx = worker.updates.clone();
+            logs.spawn(async move {
+                stream_logs(
+                    &backend,
+                    tx,
+                    &namespace,
+                    &pod,
+                    container.as_deref(),
+                    previous,
+                )
+                .await;
             });
             return Ok("streaming logs".into());
         }
@@ -419,7 +596,7 @@ async fn handle_command(command: UiEvent) -> Result<String, Error> {
             }
         }
         UiEvent::StopLogStream => {
-            cancel_log_stream().await;
+            logs.shutdown().await;
             send_update(Update::LogStreamEnded);
             return Ok("stopped log stream".into());
         }
@@ -431,7 +608,7 @@ async fn handle_command(command: UiEvent) -> Result<String, Error> {
                 tracing::info!("{message}");
                 send_update(Update::ActionDone(message));
             }
-            refresh_all().await;
+            let _ = refresh.send(watch::Refresh::Mutation);
         }
         Err(error) => {
             tracing::warn!("command failed: {error}");
@@ -441,8 +618,17 @@ async fn handle_command(command: UiEvent) -> Result<String, Error> {
     Ok("".into())
 }
 
-async fn stream_logs(namespace: &str, pod: &str, container: Option<&str>, previous: bool) {
-    let backend = backend();
+async fn stream_logs(
+    backend: &Backend,
+    tx: mpsc::Sender<Update>,
+    namespace: &str,
+    pod: &str,
+    container: Option<&str>,
+    previous: bool,
+) {
+    let send_update = |u| {
+        let _ = tx.send(u);
+    };
     let mut receiver = match backend
         .kube
         .stream_pod_logs(namespace, pod, container, previous)
@@ -455,37 +641,75 @@ async fn stream_logs(namespace: &str, pod: &str, container: Option<&str>, previo
         }
     };
 
-    // Starting a stream replaces the sender, which cancels any previous one.
-    let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
-    *stream_cancel_slot().lock().await = Some(cancel_tx);
-
     // Forward lines in batches so a busy log costs a few UI polls, not one each.
     let mut batch = Vec::with_capacity(64);
-    let mut cancelled = false;
-    loop {
-        tokio::select! {
-            _ = &mut cancel_rx => {
-                cancelled = true;
-                break;
-            }
-            line = receiver.recv() => match line {
-                Some(line) => {
-                    batch.push(line);
-                    if batch.len() >= 64 {
-                        send_update(Update::LogLines(std::mem::take(&mut batch)));
-                    }
-                }
-                None => break,
-            },
-        }
-    }
-    if cancelled {
-        // Stop announces the end itself; a replacement stream keeps the UI
-        // in the streaming state.
-        return;
-    }
-    if !batch.is_empty() {
-        send_update(Update::LogLines(batch));
+    while receiver.recv_many(&mut batch, 64).await > 0 {
+        send_update(Update::LogLines(std::mem::take(&mut batch)));
     }
     send_update(Update::LogStreamEnded);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn switch_checks_target_and_leaves_kubeconfig_unchanged() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        let yaml = format!(
+            r#"
+apiVersion: v1
+kind: Config
+current-context: dev
+clusters:
+- name: first
+  cluster: {{server: 'http://127.0.0.1:1'}}
+- name: second
+  cluster: {{server: 'http://{address}'}}
+contexts:
+- name: dev
+  context: {{cluster: first}}
+- name: test
+  context: {{cluster: second}}
+"#
+        );
+        std::fs::write(&path, &yaml).unwrap();
+        let mut config = AppConfig::default();
+        config.kubernetes.kubeconfig_path = Some(path.clone());
+        let initial = KubeClient::new(Some(path.clone())).await.unwrap();
+        assert_eq!(initial.context.as_deref(), Some("dev"));
+        assert_eq!(initial.contexts, ["dev", "test"]);
+        assert!(connect(&config, "missing").await.is_err());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = String::new();
+            tokio::io::AsyncBufReadExt::read_line(
+                &mut tokio::io::BufReader::new(&mut socket),
+                &mut request,
+            )
+            .await
+            .unwrap();
+            assert!(request.starts_with("GET /version "));
+            let body = r#"{"major":"1","minor":"35","gitVersion":"v1.35.0","gitCommit":"","gitTreeState":"","buildDate":"","goVersion":"","compiler":"","platform":""}"#;
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        });
+        let next = connect(&config, "test").await.unwrap();
+        server.await.unwrap();
+        assert_eq!(next.kube.server, address.to_string());
+        assert_eq!(next.kube.context.as_deref(), Some("test"));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), yaml);
+    }
 }

@@ -122,63 +122,67 @@ impl KubeClient {
             .map_err(Error::from)?
             .items;
 
-        let mut grouped: BTreeMap<(String, String), EndpointSummary> = BTreeMap::new();
-        for slice in items {
-            let Some(service) = slice
-                .metadata
-                .labels
+        Ok(group_endpoints(items))
+    }
+}
+
+pub(crate) fn group_endpoints(items: Vec<EndpointSlice>) -> Vec<EndpointSummary> {
+    let mut grouped: BTreeMap<(String, String), EndpointSummary> = BTreeMap::new();
+    for slice in items {
+        let Some(service) = slice
+            .metadata
+            .labels
+            .as_ref()
+            .and_then(|labels| labels.get("kubernetes.io/service-name"))
+            .cloned()
+        else {
+            continue;
+        };
+        let namespace = slice.namespace().unwrap_or_default();
+        let entry = grouped
+            .entry((namespace.clone(), service.clone()))
+            .or_insert_with(|| EndpointSummary {
+                service,
+                namespace,
+                ready: 0,
+                not_ready: 0,
+                ports: Vec::new(),
+                age_secs: 0,
+            });
+
+        for endpoint in &slice.endpoints {
+            // A nil `ready` means ready; only an explicit false is not.
+            let ready = endpoint
+                .conditions
                 .as_ref()
-                .and_then(|labels| labels.get("kubernetes.io/service-name"))
-                .cloned()
-            else {
-                continue;
-            };
-            let namespace = slice.namespace().unwrap_or_default();
-            let entry = grouped
-                .entry((namespace.clone(), service.clone()))
-                .or_insert_with(|| EndpointSummary {
-                    service,
-                    namespace,
-                    ready: 0,
-                    not_ready: 0,
-                    ports: Vec::new(),
-                    age_secs: 0,
-                });
-
-            for endpoint in &slice.endpoints {
-                // A nil `ready` means ready; only an explicit false is not.
-                let ready = endpoint
-                    .conditions
-                    .as_ref()
-                    .and_then(|c| c.ready)
-                    .unwrap_or(true);
-                if ready {
-                    entry.ready += 1;
-                } else {
-                    entry.not_ready += 1;
-                }
+                .and_then(|c| c.ready)
+                .unwrap_or(true);
+            if ready {
+                entry.ready += 1;
+            } else {
+                entry.not_ready += 1;
             }
+        }
 
-            if let Some(ports) = &slice.ports {
-                for port in ports {
-                    if let Some(number) = port.port {
-                        let label = match port.name.as_deref() {
-                            Some(name) if !name.is_empty() => format!("{name}:{number}"),
-                            _ => number.to_string(),
-                        };
-                        if !entry.ports.contains(&label) {
-                            entry.ports.push(label);
-                        }
+        if let Some(ports) = &slice.ports {
+            for port in ports {
+                if let Some(number) = port.port {
+                    let label = match port.name.as_deref() {
+                        Some(name) if !name.is_empty() => format!("{name}:{number}"),
+                        _ => number.to_string(),
+                    };
+                    if !entry.ports.contains(&label) {
+                        entry.ports.push(label);
                     }
                 }
             }
-
-            // The oldest slice approximates the age of the Service.
-            entry.age_secs = entry.age_secs.max(super::age_secs(&slice));
         }
 
-        Ok(grouped.into_values().collect())
+        // The oldest slice approximates the age of the Service.
+        entry.age_secs = entry.age_secs.max(super::age_secs(&slice));
     }
+
+    grouped.into_values().collect()
 }
 
 fn format_port(port: &ServiceBackendPort) -> String {
@@ -189,7 +193,7 @@ fn format_port(port: &ServiceBackendPort) -> String {
     }
 }
 
-fn ingress_to_summary(ingress: Ingress) -> IngressSummary {
+pub(crate) fn ingress_to_summary(ingress: Ingress) -> IngressSummary {
     let name = ingress.name_any();
     let namespace = ingress.namespace().unwrap_or_default();
     let spec = ingress.spec.as_ref();
