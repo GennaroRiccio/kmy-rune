@@ -367,6 +367,13 @@ pub struct ManifestPreview {
     pub(crate) resources: Vec<ManifestResourcePreview>,
 }
 
+impl ManifestPreview {
+    #[cfg(test)]
+    pub(crate) fn for_test(resources: Vec<ManifestResourcePreview>) -> Self {
+        Self { resources }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ManifestResourcePreview {
     pub(crate) kind: String,
@@ -377,6 +384,34 @@ pub struct ManifestResourcePreview {
     api_version: String,
     resource: ApiResource,
     patch: Value,
+}
+
+impl ManifestResourcePreview {
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        kind: &str,
+        namespace: &str,
+        name: &str,
+        diff: &str,
+        creating: bool,
+    ) -> Self {
+        Self {
+            kind: kind.into(),
+            namespace: namespace.into(),
+            name: name.into(),
+            diff: diff.into(),
+            creating,
+            api_version: "v1".into(),
+            resource: ApiResource {
+                group: String::new(),
+                version: "v1".into(),
+                api_version: "v1".into(),
+                kind: kind.into(),
+                plural: "tests".into(),
+            },
+            patch: Value::Null,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

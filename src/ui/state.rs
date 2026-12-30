@@ -3999,6 +3999,83 @@ mod tests {
         );
         assert!(rt.find("namespace-inspector").is_some());
     }
+
+    #[test]
+    fn deploy_editor_previews_and_applies_multiple_resources_after_confirmation() {
+        use crate::kube_client::deployments::{ManifestPreview, ManifestResourcePreview};
+
+        let (mut state, mut commands) = test_state_with_commands();
+        let mut dialog = DeployDialogState::new("prod");
+        dialog.yaml_text = TextEdit::new(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\n---\napiVersion: v1\nkind: Service\nmetadata:\n  name: web-svc\n",
+        );
+        dialog.preview = Some(ManifestPreview::for_test(vec![
+            ManifestResourcePreview::for_test(
+                "Deployment",
+                "prod",
+                "web",
+                "-  replicas: 1\n+  replicas: 2\n",
+                false,
+            ),
+            ManifestResourcePreview::for_test(
+                "Service",
+                "prod",
+                "web-svc",
+                "+kind: Service\n",
+                true,
+            ),
+        ]));
+        state.deploy_dialog = Some(dialog);
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::ui::views::root_view,
+            (900.0, 700.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.3);
+        let texts: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter_map(|element| element.text)
+            .collect();
+        for expected in [
+            "Dry-run · 2 resources in prod",
+            "Update · Deployment prod/web",
+            "Create · Service prod/web-svc",
+            "-  replicas: 1",
+            "+  replicas: 2",
+            "+kind: Service",
+            "Confirm apply (2 resources)",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing {expected:?} in {texts:?}"
+            );
+        }
+
+        let (x, y) = rt.find("confirm-apply").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        let UiEvent::ApplyManifest(preview) = commands.try_recv().unwrap() else {
+            panic!("expected ApplyManifest");
+        };
+        assert_eq!(preview.resources.len(), 2);
+        assert_eq!(preview.resources[0].kind, "Deployment");
+        assert_eq!(preview.resources[0].name, "web");
+        assert!(!preview.resources[0].creating);
+        assert_eq!(preview.resources[1].kind, "Service");
+        assert_eq!(preview.resources[1].name, "web-svc");
+        assert!(preview.resources[1].creating);
+        assert!(commands.try_recv().is_err());
+        let dialog = rt.state.deploy_dialog.as_ref().unwrap();
+        assert!(dialog.busy);
+        assert!(dialog.preview.is_none());
+        rt.frame(0.3);
+        assert!(rt.find("confirm-apply").is_none());
+    }
+
     #[test]
     fn deploy_dialog_loads_manifest_file_and_keeps_draft_on_error() {
         let mut dialog = DeployDialogState::new("prod");
