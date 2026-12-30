@@ -539,9 +539,28 @@ async fn handle_command(
             return Ok(String::new());
         }
         UiEvent::ApplyManifest(preview) => match backend.kube.apply_preview(preview).await {
-            Ok(d) => {
+            Ok(applied) => {
                 send_update(Update::ManifestApplied);
-                Ok(format!("applied {}/{}", d.namespace, d.name))
+                let summary = match applied.as_slice() {
+                    [] => "applied manifest".to_string(),
+                    [resource] => format!(
+                        "applied {} {}/{}",
+                        resource.kind, resource.namespace, resource.name
+                    ),
+                    resources => format!(
+                        "applied {} resources: {}",
+                        resources.len(),
+                        resources
+                            .iter()
+                            .map(|resource| format!(
+                                "{} {}/{}",
+                                resource.kind, resource.namespace, resource.name
+                            ))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                };
+                Ok(summary)
             }
             Err(error) => {
                 send_update(Update::ManifestResult(Err(error.to_string())));

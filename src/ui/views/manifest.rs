@@ -208,11 +208,18 @@ pub(super) fn view(editor: &ManifestEditorState, t: &tok::Theme) -> El {
 }
 
 pub(super) fn diff_view(changes: &str, t: &tok::Theme) -> El {
-    let mut diff = col()
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(rune::ScrollSpec::default());
+    diff_lines(
+        col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(rune::ScrollSpec::default()),
+        changes,
+        t,
+    )
+}
+
+pub(super) fn diff_lines(mut diff: El, changes: &str, t: &tok::Theme) -> El {
     for line in changes.lines() {
         let color = match line.as_bytes().first() {
             Some(b'+') => theme::good(),

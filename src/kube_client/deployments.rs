@@ -1,12 +1,17 @@
 //! Deployment-related Kubernetes operations.
 
+use std::collections::HashSet;
+
 use k8s_openapi::api::apps::v1::{Deployment, ReplicaSet};
 use k8s_openapi::api::core::v1::Pod;
 use kube::{
     Api, ResourceExt,
     api::{DeleteParams, Patch, PatchParams},
+    core::{ApiResource, DynamicObject, GroupVersionKind},
+    discovery::Scope,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tracing::instrument;
 
 use super::KubeClient;
@@ -205,55 +210,153 @@ impl KubeClient {
         Ok(())
     }
 
-    /// Validate against admission and field ownership without persisting changes.
-    pub async fn preview_deployment(&self, namespace: &str, yaml: &str) -> Result<ManifestPreview> {
-        let (name, mut patch) = parse_manifest(namespace, yaml)?;
-        let api: Api<Deployment> = Api::namespaced(self.client().clone(), namespace);
-        let live = api.get_opt(&name).await?;
-        if let Some(version) = live.as_ref().and_then(ResourceExt::resource_version)
-            && patch["metadata"]["resourceVersion"].is_null()
-        {
-            patch["metadata"]["resourceVersion"] = version.into();
+    async fn resolve_manifest_resource(
+        &self,
+        api_version: &str,
+        kind: &str,
+    ) -> std::result::Result<ResourceInfo, String> {
+        if let Some(resource) = builtin_resource(api_version, kind) {
+            return Ok(resource);
         }
-        let proposed = api
-            .patch(&name, &apply_params().dry_run(), &Patch::Apply(&patch))
-            .await?;
-        let before = live.map(comparable_yaml).transpose()?.unwrap_or_default();
-        let after = comparable_yaml(proposed)?;
-        let diff = similar::TextDiff::from_lines(&before, &after)
-            .unified_diff()
-            .context_radius(3)
-            .header("live", "dry-run")
-            .to_string();
-        Ok(ManifestPreview {
-            namespace: namespace.into(),
-            name,
-            patch,
-            diff,
-            creating: before.is_empty(),
+        let (group, version) = split_api_version(api_version)
+            .ok_or_else(|| format!("Invalid apiVersion {api_version:?}"))?;
+        let gvk = GroupVersionKind::gvk(group, version, kind);
+        let (resource, capabilities) = kube::discovery::pinned_kind(self.client(), &gvk)
+            .await
+            .map_err(|error| format!("Unknown resource {api_version} {kind}: {error}"))?;
+        Ok(ResourceInfo {
+            resource,
+            namespaced: capabilities.scope == Scope::Namespaced,
         })
     }
 
-    pub async fn apply_preview(&self, preview: ManifestPreview) -> Result<DeploymentSummary> {
-        let api: Api<Deployment> = Api::namespaced(self.client().clone(), &preview.namespace);
-        if preview.creating && api.get_opt(&preview.name).await?.is_some() {
-            return Err(Error::InvalidResource(
-                "Deployment appeared after preview. Run dry-run again.".into(),
-            ));
+    /// Validate every YAML document against admission and field ownership without persisting changes.
+    pub async fn preview_deployment(&self, namespace: &str, yaml: &str) -> Result<ManifestPreview> {
+        let documents = parse_manifest(namespace, yaml)?;
+        let mut resources = Vec::with_capacity(documents.len());
+        for document in documents {
+            let ManifestDocument {
+                document: number,
+                api_version,
+                kind,
+                name,
+                mut patch,
+            } = document;
+            let info = self
+                .resolve_manifest_resource(&api_version, &kind)
+                .await
+                .map_err(|message| document_error(number, message))?;
+            if !info.namespaced {
+                return Err(document_error(
+                    number,
+                    format!(
+                        "{kind} {name} is cluster-scoped and cannot be applied to namespace {namespace}"
+                    ),
+                ));
+            }
+            let api = Api::<DynamicObject>::namespaced_with(
+                self.client().clone(),
+                namespace,
+                &info.resource,
+            );
+            let live = api.get_opt(&name).await.map_err(|error| {
+                Error::InvalidResource(format!("Document {number}: {kind} {name}: {error}"))
+            })?;
+            if let Some(version) = live.as_ref().and_then(ResourceExt::resource_version)
+                && patch["metadata"]["resourceVersion"].is_null()
+            {
+                patch["metadata"]["resourceVersion"] = version.into();
+            }
+            let proposed = api
+                .patch(&name, &apply_params().dry_run(), &Patch::Apply(&patch))
+                .await
+                .map_err(|error| {
+                    Error::InvalidResource(format!("Document {number}: {kind} {name}: {error}"))
+                })?;
+            let before = live
+                .map(super::manifest::editable_yaml)
+                .transpose()?
+                .unwrap_or_default();
+            let after = super::manifest::editable_yaml(proposed)?;
+            let diff = similar::TextDiff::from_lines(&before, &after)
+                .unified_diff()
+                .context_radius(3)
+                .header("live", "dry-run")
+                .to_string();
+            resources.push(ManifestResourcePreview {
+                api_version,
+                kind,
+                namespace: namespace.into(),
+                name,
+                diff,
+                creating: before.is_empty(),
+                resource: info.resource,
+                patch,
+            });
         }
-        let result = api
-            .patch(
-                &preview.name,
-                &apply_params(),
-                &Patch::Apply(&preview.patch),
-            )
-            .await?;
-        Ok(deployment_to_summary(result))
+        Ok(ManifestPreview { resources })
     }
 
-    /// Apply a deployment manifest from YAML string.
+    pub async fn apply_preview(&self, preview: ManifestPreview) -> Result<Vec<AppliedResource>> {
+        let total = preview.resources.len();
+        let mut applied = Vec::with_capacity(total);
+        for resource in preview.resources {
+            let api = Api::<DynamicObject>::namespaced_with(
+                self.client().clone(),
+                &resource.namespace,
+                &resource.resource,
+            );
+            let result = async {
+                if resource.creating && api.get_opt(&resource.name).await?.is_some() {
+                    return Err(Error::InvalidResource(format!(
+                        "{} {}/{} appeared after preview. Run dry-run again.",
+                        resource.kind, resource.namespace, resource.name
+                    )));
+                }
+                api.patch(
+                    &resource.name,
+                    &apply_params(),
+                    &Patch::Apply(&resource.patch),
+                )
+                .await?;
+                Ok::<(), Error>(())
+            }
+            .await;
+            if let Err(error) = result {
+                let message = if applied.is_empty() {
+                    format!(
+                        "Failed to apply {} {}/{}: {error}",
+                        resource.kind, resource.namespace, resource.name
+                    )
+                } else {
+                    format!(
+                        "Applied {} of {total} resources, then failed on {} {}/{}: {error}",
+                        applied.len(),
+                        resource.kind,
+                        resource.namespace,
+                        resource.name
+                    )
+                };
+                return Err(Error::InvalidResource(message));
+            }
+            applied.push(AppliedResource {
+                api_version: resource.api_version,
+                kind: resource.kind,
+                namespace: resource.namespace,
+                name: resource.name,
+                creating: resource.creating,
+            });
+        }
+        Ok(applied)
+    }
+
+    /// Apply a manifest from YAML string after a successful dry-run preview.
     #[instrument(skip(self, yaml))]
-    pub async fn apply_deployment(&self, namespace: &str, yaml: &str) -> Result<DeploymentSummary> {
+    pub async fn apply_deployment(
+        &self,
+        namespace: &str,
+        yaml: &str,
+    ) -> Result<Vec<AppliedResource>> {
         let preview = self.preview_deployment(namespace, yaml).await?;
         self.apply_preview(preview).await
     }
@@ -261,61 +364,236 @@ impl KubeClient {
 
 #[derive(Debug, Clone)]
 pub struct ManifestPreview {
+    pub(crate) resources: Vec<ManifestResourcePreview>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ManifestResourcePreview {
+    pub(crate) kind: String,
     pub(crate) namespace: String,
     pub(crate) name: String,
     pub(crate) diff: String,
     pub(crate) creating: bool,
-    patch: serde_json::Value,
+    api_version: String,
+    resource: ApiResource,
+    patch: Value,
+}
+
+#[derive(Debug, Clone)]
+pub struct AppliedResource {
+    pub api_version: String,
+    pub kind: String,
+    pub namespace: String,
+    pub name: String,
+    pub creating: bool,
+}
+
+struct ResourceInfo {
+    resource: ApiResource,
+    namespaced: bool,
+}
+
+#[derive(Debug)]
+struct ManifestDocument {
+    document: usize,
+    api_version: String,
+    kind: String,
+    name: String,
+    patch: Value,
+}
+
+const BUILTIN_RESOURCES: &[(&str, &str, &str, bool)] = &[
+    ("v1", "Pod", "pods", true),
+    ("v1", "Service", "services", true),
+    ("v1", "ConfigMap", "configmaps", true),
+    ("v1", "Secret", "secrets", true),
+    (
+        "v1",
+        "PersistentVolumeClaim",
+        "persistentvolumeclaims",
+        true,
+    ),
+    ("v1", "ServiceAccount", "serviceaccounts", true),
+    ("v1", "Namespace", "namespaces", false),
+    ("v1", "PersistentVolume", "persistentvolumes", false),
+    ("v1", "Node", "nodes", false),
+    ("apps/v1", "Deployment", "deployments", true),
+    ("apps/v1", "StatefulSet", "statefulsets", true),
+    ("apps/v1", "DaemonSet", "daemonsets", true),
+    ("apps/v1", "ReplicaSet", "replicasets", true),
+    ("batch/v1", "Job", "jobs", true),
+    ("batch/v1", "CronJob", "cronjobs", true),
+    ("networking.k8s.io/v1", "Ingress", "ingresses", true),
+    (
+        "networking.k8s.io/v1",
+        "NetworkPolicy",
+        "networkpolicies",
+        true,
+    ),
+    (
+        "autoscaling/v1",
+        "HorizontalPodAutoscaler",
+        "horizontalpodautoscalers",
+        true,
+    ),
+    (
+        "autoscaling/v2",
+        "HorizontalPodAutoscaler",
+        "horizontalpodautoscalers",
+        true,
+    ),
+    (
+        "policy/v1",
+        "PodDisruptionBudget",
+        "poddisruptionbudgets",
+        true,
+    ),
+    ("rbac.authorization.k8s.io/v1", "Role", "roles", true),
+    (
+        "rbac.authorization.k8s.io/v1",
+        "RoleBinding",
+        "rolebindings",
+        true,
+    ),
+    (
+        "rbac.authorization.k8s.io/v1",
+        "ClusterRole",
+        "clusterroles",
+        false,
+    ),
+    (
+        "rbac.authorization.k8s.io/v1",
+        "ClusterRoleBinding",
+        "clusterrolebindings",
+        false,
+    ),
+];
+
+fn builtin_resource(api_version: &str, kind: &str) -> Option<ResourceInfo> {
+    let &(av, k, plural, namespaced) = BUILTIN_RESOURCES
+        .iter()
+        .find(|&&(av, k, _, _)| av == api_version && k == kind)?;
+    let (group, version) = split_api_version(av).expect("built-in apiVersion is valid");
+    Some(ResourceInfo {
+        resource: ApiResource {
+            group: group.into(),
+            version: version.into(),
+            api_version: av.into(),
+            kind: k.into(),
+            plural: plural.into(),
+        },
+        namespaced,
+    })
+}
+
+fn split_api_version(api_version: &str) -> Option<(&str, &str)> {
+    if api_version.is_empty() || api_version.chars().any(char::is_whitespace) {
+        return None;
+    }
+    match api_version.split_once('/') {
+        Some((group, version))
+            if !group.is_empty() && !version.is_empty() && !version.contains('/') =>
+        {
+            Some((group, version))
+        }
+        Some(_) => None,
+        None => Some(("", api_version)),
+    }
 }
 
 fn apply_params() -> PatchParams {
     PatchParams::apply("kmy-rune").validation_strict()
 }
 
-fn parse_manifest(namespace: &str, yaml: &str) -> Result<(String, serde_json::Value)> {
-    // Keep the original fields: typed deserialization would discard misspelled
-    // keys before the API server's strict validation can report them.
-    let value: serde_yaml::Value =
-        serde_yaml::from_str(yaml).map_err(|e| Error::InvalidResource(e.to_string()))?;
-    let mut patch =
-        serde_json::to_value(value).map_err(|e| Error::InvalidResource(e.to_string()))?;
-    if patch["apiVersion"] != "apps/v1" || patch["kind"] != "Deployment" {
-        return Err(Error::InvalidResource(
-            "Expected an apps/v1 Deployment".into(),
-        ));
-    }
-    let name = patch["metadata"]["name"]
-        .as_str()
-        .filter(|s| {
-            !s.is_empty()
-                && s.split('.').all(|part| {
-                    !part.is_empty()
-                        && !part.starts_with('-')
-                        && !part.ends_with('-')
-                        && part
-                            .bytes()
-                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-                })
-        })
-        .ok_or_else(|| Error::InvalidResource("Missing or invalid metadata.name".into()))?
-        .to_owned();
-    if !patch["metadata"]["namespace"].is_null() && patch["metadata"]["namespace"] != namespace {
-        return Err(Error::InvalidResource(format!(
-            "metadata.namespace must match {namespace}"
-        )));
-    }
-    patch["metadata"]["namespace"] = namespace.into();
-    Ok((name, patch))
+fn document_error(document: usize, message: impl std::fmt::Display) -> Error {
+    Error::InvalidResource(format!("Document {document}: {message}"))
 }
 
-fn comparable_yaml(mut d: Deployment) -> Result<String> {
-    d.status = None;
-    d.metadata.managed_fields = None;
-    d.metadata.resource_version = None;
-    d.metadata.creation_timestamp = None;
-    d.metadata.generation = None;
-    d.metadata.uid = None;
-    serde_yaml::to_string(&d).map_err(|e| Error::InvalidResource(e.to_string()))
+fn is_valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.split('.').all(|part| {
+            !part.is_empty()
+                && !part.starts_with('-')
+                && !part.ends_with('-')
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
+fn parse_manifest(namespace: &str, yaml: &str) -> Result<Vec<ManifestDocument>> {
+    // Keep the original fields: typed deserialization would discard misspelled
+    // keys before the API server's strict validation can report them.
+    let mut documents = Vec::new();
+    let mut seen = HashSet::new();
+    for (index, document) in serde_yaml::Deserializer::from_str(yaml).enumerate() {
+        let number = index + 1;
+        let value = serde_yaml::Value::deserialize(document)
+            .map_err(|error| document_error(number, error))?;
+        if value.is_null() {
+            continue;
+        }
+        let mut patch =
+            serde_json::to_value(value).map_err(|error| document_error(number, error))?;
+        if !patch.is_object() {
+            return Err(document_error(number, "expected a YAML mapping"));
+        }
+        let api_version = patch
+            .get("apiVersion")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| document_error(number, "Missing or invalid apiVersion"))?
+            .to_owned();
+        let kind = patch
+            .get("kind")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| document_error(number, "Missing or invalid kind"))?
+            .to_owned();
+        let (group, _) = split_api_version(&api_version)
+            .ok_or_else(|| document_error(number, format!("Invalid apiVersion {api_version:?}")))?;
+        let metadata = patch
+            .get("metadata")
+            .and_then(Value::as_object)
+            .ok_or_else(|| document_error(number, "Missing or invalid metadata"))?;
+        let name = metadata
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| is_valid_name(name))
+            .ok_or_else(|| document_error(number, "Missing or invalid metadata.name"))?
+            .to_owned();
+        if let Some(value) = metadata.get("namespace")
+            && !value.is_null()
+            && value.as_str() != Some(namespace)
+        {
+            return Err(document_error(
+                number,
+                format!("metadata.namespace must match {namespace}"),
+            ));
+        }
+        if let Some(metadata) = patch.get_mut("metadata").and_then(Value::as_object_mut) {
+            metadata.insert("namespace".into(), Value::String(namespace.into()));
+        }
+        if !seen.insert((group.to_owned(), kind.clone(), name.clone())) {
+            return Err(document_error(
+                number,
+                format!("Duplicate resource {kind}/{name}"),
+            ));
+        }
+        documents.push(ManifestDocument {
+            document: number,
+            api_version,
+            kind,
+            name,
+            patch,
+        });
+    }
+    if documents.is_empty() {
+        return Err(Error::InvalidResource(
+            "Manifest contains no YAML documents".into(),
+        ));
+    }
+    Ok(documents)
 }
 
 pub(crate) fn deployment_to_summary(d: Deployment) -> DeploymentSummary {
@@ -393,9 +671,32 @@ mod manifest_tests {
     use super::*;
     const YAML: &str = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n";
 
+    const MULTI_DOCUMENT: &str = "\
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  replicas: 1
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web-svc
+  namespace: prod
+spec:
+  selector:
+    app: web
+  ports:
+    - port: 80
+      targetPort: 80
+";
+
     #[test]
     fn validate_target_and_preserve_unknown_fields_for_strict_validation() {
-        let (_, patch) = parse_manifest("prod", &format!("{YAML}spec:\n  replcias: 2")).unwrap();
+        let documents = parse_manifest("prod", &format!("{YAML}spec:\n  replcias: 2")).unwrap();
+        assert_eq!(documents.len(), 1);
+        let patch = &documents[0].patch;
         assert_eq!(patch["metadata"]["namespace"], "prod");
         assert_eq!(patch["spec"]["replcias"], 2);
         assert!(!apply_params().force);
@@ -403,17 +704,312 @@ mod manifest_tests {
     }
 
     #[test]
-    fn reject_ambiguous_or_wrong_targets_before_contacting_the_cluster() {
+    fn parse_all_yaml_documents_and_ignore_empty_sections() {
+        let yaml = format!("---\n{MULTI_DOCUMENT}\n---\n# trailing comment\n");
+        let documents = parse_manifest("prod", &yaml).unwrap();
+        assert_eq!(documents.len(), 2);
+        assert_eq!(documents[0].document, 1);
+        assert_eq!(documents[0].api_version, "apps/v1");
+        assert_eq!(documents[0].kind, "Deployment");
+        assert_eq!(documents[0].name, "web");
+        assert_eq!(documents[0].patch["metadata"]["namespace"], "prod");
+        assert_eq!(documents[1].document, 2);
+        assert_eq!(documents[1].api_version, "v1");
+        assert_eq!(documents[1].kind, "Service");
+        assert_eq!(documents[1].name, "web-svc");
+        assert_eq!(documents[1].patch["metadata"]["namespace"], "prod");
+    }
+
+    #[test]
+    fn reject_invalid_documents_with_their_position() {
         for invalid in [
-            YAML.replace("Deployment", "Pod"),
-            YAML.replace("apps/v1", "v1"),
             YAML.replace("api\n", "../bad\n"),
             format!("{YAML}  namespace: dev"),
-            format!("{YAML}---\n{YAML}"),
             format!("{YAML}  name: another"),
+            YAML.replace("apps/v1", "/v1"),
+            YAML.replace("kind: Deployment", "kind: \"\""),
             "metadata: [".into(),
         ] {
             assert!(parse_manifest("prod", &invalid).is_err(), "{invalid}");
         }
+        let invalid_second = format!("{YAML}---\n{YAML}  namespace: dev\n");
+        let error = parse_manifest("prod", &invalid_second)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Document 2"), "{error}");
+        assert!(error.contains("metadata.namespace"), "{error}");
+        let duplicate = format!("{YAML}---\n{YAML}");
+        let error = parse_manifest("prod", &duplicate).unwrap_err().to_string();
+        assert!(error.contains("Document 2"), "{error}");
+        assert!(
+            error.contains("Duplicate resource Deployment/api"),
+            "{error}"
+        );
+        let error = parse_manifest("prod", "# only comments\n---\n")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("no YAML documents"), "{error}");
+    }
+
+    #[test]
+    fn reject_unknown_builtin_combinations_and_recognize_scopes() {
+        assert!(builtin_resource("v1", "Deployment").is_none());
+        assert!(builtin_resource("apps/v1", "Pod").is_none());
+        let service = builtin_resource("v1", "Service").unwrap();
+        assert!(service.namespaced);
+        assert_eq!(service.resource.plural, "services");
+        let namespace = builtin_resource("v1", "Namespace").unwrap();
+        assert!(!namespace.namespaced);
+    }
+
+    #[tokio::test]
+    async fn reject_cluster_scoped_resources_before_contacting_the_cluster() {
+        let client =
+            kube::Client::try_from(kube::Config::new("http://127.0.0.1:1".parse().unwrap()))
+                .unwrap();
+        let kube = KubeClient::from_client(client);
+        let error = kube
+            .preview_deployment(
+                "prod",
+                "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: staging\n",
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("cluster-scoped"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn preview_and_apply_all_documents_in_order() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        async fn respond(stream: &mut tokio::net::TcpStream, status: &str, body: &Value) {
+            let body = body.to_string();
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = kube::Client::try_from(kube::Config::new(url.parse().unwrap())).unwrap();
+        let kube = KubeClient::from_client(client);
+
+        let live_deployment = serde_json::json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {
+                "name": "web",
+                "namespace": "prod",
+                "uid": "deployment-uid",
+                "resourceVersion": "7",
+                "managedFields": [],
+                "creationTimestamp": "2026-01-01T00:00:00Z",
+                "generation": 1
+            },
+            "spec": {"replicas": 1},
+            "status": {"readyReplicas": 1}
+        });
+        let expected_deployment = serde_json::json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {
+                "name": "web",
+                "namespace": "prod",
+                "resourceVersion": "7"
+            },
+            "spec": {"replicas": 2}
+        });
+        let expected_service = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {
+                "name": "web-svc",
+                "namespace": "prod"
+            },
+            "spec": {
+                "selector": {"app": "web"},
+                "ports": [{"port": 80, "targetPort": 80}]
+            }
+        });
+        let not_found = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Status",
+            "metadata": {},
+            "status": "Failure",
+            "message": "services \"web-svc\" not found",
+            "reason": "NotFound",
+            "details": {"name": "web-svc", "kind": "services"},
+            "code": 404
+        });
+
+        let server = tokio::spawn(async move {
+            for step in 0..7 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(socket);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let request_line = line.clone();
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(size) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = size.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                if length > 0 {
+                    stream.read_exact(&mut body).await.unwrap();
+                }
+                let parsed: Option<Value> =
+                    (length > 0).then(|| serde_json::from_slice(&body).unwrap());
+                match step {
+                    0 => {
+                        assert!(
+                            request_line
+                                .starts_with("GET /apis/apps/v1/namespaces/prod/deployments/web "),
+                            "{request_line}"
+                        );
+                        respond(stream.get_mut(), "200 OK", &live_deployment).await;
+                    }
+                    1 => {
+                        assert!(
+                            request_line.starts_with(
+                                "PATCH /apis/apps/v1/namespaces/prod/deployments/web?"
+                            ),
+                            "{request_line}"
+                        );
+                        assert!(request_line.contains("dryRun=All"), "{request_line}");
+                        assert!(
+                            request_line.contains("fieldValidation=Strict"),
+                            "{request_line}"
+                        );
+                        assert_eq!(parsed.as_ref(), Some(&expected_deployment));
+                        let mut response = expected_deployment.clone();
+                        response["metadata"]["uid"] = "deployment-uid".into();
+                        response["metadata"]["managedFields"] = serde_json::json!([]);
+                        response["metadata"]["creationTimestamp"] = "2026-01-01T00:00:00Z".into();
+                        response["status"] = serde_json::json!({"readyReplicas": 1});
+                        respond(stream.get_mut(), "200 OK", &response).await;
+                    }
+                    2 => {
+                        assert!(
+                            request_line
+                                .starts_with("GET /api/v1/namespaces/prod/services/web-svc "),
+                            "{request_line}"
+                        );
+                        respond(stream.get_mut(), "404 Not Found", &not_found).await;
+                    }
+                    3 => {
+                        assert!(
+                            request_line
+                                .starts_with("PATCH /api/v1/namespaces/prod/services/web-svc?"),
+                            "{request_line}"
+                        );
+                        assert!(request_line.contains("dryRun=All"), "{request_line}");
+                        assert!(
+                            request_line.contains("fieldValidation=Strict"),
+                            "{request_line}"
+                        );
+                        assert_eq!(parsed.as_ref(), Some(&expected_service));
+                        let mut response = expected_service.clone();
+                        response["metadata"]["uid"] = "service-uid".into();
+                        response["metadata"]["resourceVersion"] = "9".into();
+                        response["metadata"]["creationTimestamp"] = "2026-01-01T00:00:00Z".into();
+                        response["status"] = serde_json::json!({"loadBalancer": {}});
+                        respond(stream.get_mut(), "200 OK", &response).await;
+                    }
+                    4 => {
+                        assert!(
+                            request_line.starts_with(
+                                "PATCH /apis/apps/v1/namespaces/prod/deployments/web?"
+                            ),
+                            "{request_line}"
+                        );
+                        assert!(!request_line.contains("dryRun=All"), "{request_line}");
+                        assert_eq!(parsed.as_ref(), Some(&expected_deployment));
+                        respond(stream.get_mut(), "200 OK", &expected_deployment).await;
+                    }
+                    5 => {
+                        assert!(
+                            request_line
+                                .starts_with("GET /api/v1/namespaces/prod/services/web-svc "),
+                            "{request_line}"
+                        );
+                        respond(stream.get_mut(), "404 Not Found", &not_found).await;
+                    }
+                    6 => {
+                        assert!(
+                            request_line
+                                .starts_with("PATCH /api/v1/namespaces/prod/services/web-svc?"),
+                            "{request_line}"
+                        );
+                        assert!(!request_line.contains("dryRun=All"), "{request_line}");
+                        assert_eq!(parsed.as_ref(), Some(&expected_service));
+                        respond(stream.get_mut(), "200 OK", &expected_service).await;
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        });
+
+        let yaml = "\
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  replicas: 2
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web-svc
+spec:
+  selector:
+    app: web
+  ports:
+    - port: 80
+      targetPort: 80
+";
+        let preview = kube.preview_deployment("prod", yaml).await.unwrap();
+        assert_eq!(preview.resources.len(), 2);
+        let deployment = &preview.resources[0];
+        assert_eq!(deployment.kind, "Deployment");
+        assert_eq!(deployment.name, "web");
+        assert!(!deployment.creating);
+        assert!(
+            deployment.diff.contains("-  replicas: 1"),
+            "{}",
+            deployment.diff
+        );
+        assert!(
+            deployment.diff.contains("+  replicas: 2"),
+            "{}",
+            deployment.diff
+        );
+        assert!(!deployment.diff.contains("status:"));
+        let service = &preview.resources[1];
+        assert_eq!(service.kind, "Service");
+        assert_eq!(service.name, "web-svc");
+        assert!(service.creating);
+        assert!(service.diff.contains("+kind: Service"), "{}", service.diff);
+        assert!(!service.diff.contains("status:"));
+        assert!(!service.diff.contains("resourceVersion"));
+        assert!(!service.diff.contains("uid:"));
+
+        let applied = kube.apply_preview(preview).await.unwrap();
+        assert_eq!(applied.len(), 2);
+        assert_eq!(applied[0].kind, "Deployment");
+        assert!(!applied[0].creating);
+        assert_eq!(applied[1].kind, "Service");
+        assert!(applied[1].creating);
+        server.await.unwrap();
     }
 }

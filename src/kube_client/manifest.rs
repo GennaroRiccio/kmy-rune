@@ -337,7 +337,7 @@ fn dynamic_object(value: Value) -> Result<DynamicObject> {
     serde_json::from_value(value).map_err(|e| Error::InvalidResource(e.to_string()))
 }
 
-fn editable_yaml(object: DynamicObject) -> Result<String> {
+pub(crate) fn editable_yaml(object: DynamicObject) -> Result<String> {
     let mut value =
         serde_json::to_value(object).map_err(|e| Error::InvalidResource(e.to_string()))?;
     clean_manifest(&mut value);

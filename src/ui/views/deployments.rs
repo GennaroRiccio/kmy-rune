@@ -368,12 +368,79 @@ pub(crate) fn deploy_editor(s: &AppState, t: &tok::Theme) -> El {
         return empty("Waiting for the Kubernetes API…", t);
     }
     if let Some(preview) = &dialog.preview {
-        let mut diff = super::manifest::diff_view(&preview.diff, t);
-        let mut actions = row().gap(tok::space::S2).flex_wrap();
-        if preview.diff.is_empty() {
-            diff = diff.child(empty("No changes to the deployment.", t));
+        let multi = preview.resources.len() > 1;
+        let has_changes = preview
+            .resources
+            .iter()
+            .any(|resource| !resource.diff.is_empty());
+        let mut diffs = col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(rune::ScrollSpec::default());
+        for (index, resource) in preview.resources.iter().enumerate() {
+            if multi {
+                if index > 0 {
+                    diffs = diffs.child(el().w_full().h(tok::space::S2));
+                }
+                diffs = diffs.child(
+                    text(format!(
+                        "{} · {} {}/{}",
+                        if resource.creating {
+                            "Create"
+                        } else {
+                            "Update"
+                        },
+                        resource.kind,
+                        resource.namespace,
+                        resource.name
+                    ))
+                    .font(type_::LABEL)
+                    .color(t.text)
+                    .w_full()
+                    .wrap(),
+                );
+            }
+            if resource.diff.is_empty() {
+                diffs = diffs.child(
+                    text(if multi {
+                        "No changes."
+                    } else {
+                        "No changes to apply."
+                    })
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+                );
+            } else {
+                diffs = super::manifest::diff_lines(diffs, &resource.diff, t);
+            }
+        }
+        let title = if let [resource] = preview.resources.as_slice() {
+            format!(
+                "Dry-run · {} {} {}/{}",
+                if resource.creating {
+                    "Create"
+                } else {
+                    "Update"
+                },
+                resource.kind,
+                resource.namespace,
+                resource.name
+            )
         } else {
-            actions = actions.child(button("Confirm apply", t).key("confirm-apply").on_press(
+            format!(
+                "Dry-run · {} resources in {namespace}",
+                preview.resources.len()
+            )
+        };
+        let mut actions = row().gap(tok::space::S2).flex_wrap();
+        if has_changes {
+            let label = if multi {
+                format!("Confirm apply ({} resources)", preview.resources.len())
+            } else {
+                "Confirm apply".into()
+            };
+            actions = actions.child(button(&label, t).key("confirm-apply").on_press(
                 |st: &mut AppState| {
                     if let Some(dialog) = &mut st.deploy_dialog
                         && let Some(preview) = dialog.preview.take()
@@ -389,12 +456,8 @@ pub(crate) fn deploy_editor(s: &AppState, t: &tok::Theme) -> El {
             .h_full()
             .min_h(0.0)
             .gap(tok::space::S3)
-            .child(heading(format!(
-                "Dry-run · {} {namespace}/{}",
-                if preview.creating { "Create" } else { "Update" },
-                preview.name
-            )))
-            .child(diff)
+            .child(heading(title))
+            .child(diffs)
             .child(
                 actions
                     .child(button("Edit", t).on_press(|st: &mut AppState| {

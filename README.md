@@ -46,14 +46,18 @@ To edit an existing resource, change the live YAML, select **Validate & dry-run*
 ### Applying a Deployment
 
 Select the namespace first (All targets `default`), then open **Deployments → Apply YAML**.
-Paste one `apps/v1` Deployment, or choose a YAML/JSON file with **Choose file…** / enter
-a local path and press **Load file**. The native file picker auto-loads the selected
-manifest. Loaded files must be UTF-8, non-empty and at most 2 MiB; a UTF-8 BOM is
-stripped. File errors leave the current draft untouched. **Validate & dry-run** checks the target, asks Kubernetes to
-validate the fields and runs server-side apply without persisting it. Review the
-diff against the live object. **Edit** discards the preview; **Confirm apply**
-submits the reviewed patch without forcing field ownership. Conflicts require a
-fresh preview. The diff omits status and server bookkeeping.
+Paste one or more YAML documents separated by `---` (for example a Deployment and
+its Service), or choose a YAML/JSON file with **Choose file…** / enter a local path
+and press **Load file**. The native file picker auto-loads the selected manifest.
+Loaded files must be UTF-8, non-empty and at most 2 MiB; a UTF-8 BOM is stripped.
+File errors leave the current draft untouched. **Validate & dry-run** parses every
+document, rejects duplicate resources, cluster-scoped resources and objects targeting
+another namespace, then asks Kubernetes to validate each namespaced resource and runs
+server-side apply without persisting it. Review the per-resource diff against the live
+objects. **Edit** discards the preview; **Confirm apply** submits the reviewed patches
+in document order without forcing field ownership. Conflicts require a fresh preview.
+If a later resource fails during apply, the error reports how many resources were
+already applied. The diff omits status and server bookkeeping.
 
 ### Pod terminal and port forwarding
 
@@ -185,7 +189,7 @@ cargo clippy      # lint
 cargo fmt         # format
 ```
 
-The tests cover manifest validation, create/edit/delete flows and versioned patches against a mock API, Deployment Apply YAML loading from local files and the file picker, watch updates, CPU/memory parsing, the metrics ring buffer, filtering
+The tests cover manifest validation, create/edit/delete flows and versioned patches against a mock API, multi-document Deployment Apply YAML preview/apply, loading from local files and the file picker, watch updates, CPU/memory parsing, the metrics ring buffer, filtering
 and namespace selection, dialogs, toasts, theme/namespace persistence, the
 app log buffer, the `Ctrl+K` palette, Node/Service/Namespace inspectors,
 Logs search/pause/copy/export, the Overview workload distribution helpers, port validation and the terminal/port-forward session relays — none of them need a cluster. Integration checks (list, scale,
@@ -207,7 +211,7 @@ while a refresh runs, a pod name flies from its row into the Logs header, and
 confirmation dialogs scale up with a small bounce. Everything follows the OS
 reduce-motion setting.
 
-Known gaps: the email notification channel is not implemented (Slack, webhook and desktop are); Pods and Services remain edit-only via their manifest tabs (no create/delete); Secret values are not shown in the inventory but are visible in the manifest editor.
+Known gaps: the email notification channel is not implemented (Slack, webhook and desktop are); Pods and Services remain edit-only via their manifest tabs (no create/delete); Deployment Apply YAML accepts only namespaced resources; Secret values are not shown in the inventory but are visible in the manifest editor.
 
 ## License
 
