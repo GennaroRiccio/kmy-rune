@@ -704,7 +704,43 @@ fn controller_uid<'a>(metadata: &'a kube::core::ObjectMeta, kind: &str) -> Optio
 #[cfg(test)]
 mod manifest_tests {
     use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
     const YAML: &str = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n";
+
+    async fn read_request(
+        stream: &mut BufReader<tokio::net::TcpStream>,
+    ) -> (String, Option<Value>) {
+        let mut line = String::new();
+        stream.read_line(&mut line).await.unwrap();
+        let request_line = line.clone();
+        let mut length = 0;
+        loop {
+            line.clear();
+            assert!(stream.read_line(&mut line).await.unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(size) = line.to_lowercase().strip_prefix("content-length:") {
+                length = size.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; length];
+        if length > 0 {
+            stream.read_exact(&mut body).await.unwrap();
+        }
+        let parsed = (length > 0).then(|| serde_json::from_slice(&body).unwrap());
+        (request_line, parsed)
+    }
+
+    async fn reply(stream: &mut tokio::net::TcpStream, status: &str, body: &Value) {
+        let body = body.to_string();
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+    }
 
     const MULTI_DOCUMENT: &str = "\
 apiVersion: apps/v1
@@ -1045,6 +1081,299 @@ spec:
         assert!(!applied[0].creating);
         assert_eq!(applied[1].kind, "Service");
         assert!(applied[1].creating);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn apply_preview_reports_partial_failure_and_applied_count() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = kube::Client::try_from(kube::Config::new(url.parse().unwrap())).unwrap();
+        let kube = KubeClient::from_client(client);
+
+        let deployment_patch = serde_json::json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {"name": "web", "namespace": "prod"},
+            "spec": {"replicas": 2}
+        });
+        let service_patch = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {"name": "web-svc", "namespace": "prod"},
+            "spec": {"ports": [{"port": 80}]}
+        });
+        let preview = ManifestPreview {
+            resources: vec![
+                ManifestResourcePreview {
+                    kind: "Deployment".into(),
+                    namespace: "prod".into(),
+                    name: "web".into(),
+                    diff: String::new(),
+                    creating: false,
+                    api_version: "apps/v1".into(),
+                    resource: builtin_resource("apps/v1", "Deployment").unwrap().resource,
+                    patch: deployment_patch.clone(),
+                },
+                ManifestResourcePreview {
+                    kind: "Service".into(),
+                    namespace: "prod".into(),
+                    name: "web-svc".into(),
+                    diff: String::new(),
+                    creating: false,
+                    api_version: "v1".into(),
+                    resource: builtin_resource("v1", "Service").unwrap().resource,
+                    patch: service_patch.clone(),
+                },
+            ],
+        };
+
+        let server = tokio::spawn(async move {
+            for step in 0..2 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(socket);
+                let (request_line, body) = read_request(&mut stream).await;
+                match step {
+                    0 => {
+                        assert!(
+                            request_line.starts_with(
+                                "PATCH /apis/apps/v1/namespaces/prod/deployments/web?"
+                            ),
+                            "{request_line}"
+                        );
+                        assert!(!request_line.contains("dryRun=All"), "{request_line}");
+                        assert_eq!(body.as_ref(), Some(&deployment_patch));
+                        let response = serde_json::json!({
+                            "apiVersion": "apps/v1",
+                            "kind": "Deployment",
+                            "metadata": {
+                                "name": "web",
+                                "namespace": "prod",
+                                "resourceVersion": "8"
+                            }
+                        });
+                        reply(stream.get_mut(), "200 OK", &response).await;
+                    }
+                    1 => {
+                        assert!(
+                            request_line
+                                .starts_with("PATCH /api/v1/namespaces/prod/services/web-svc?"),
+                            "{request_line}"
+                        );
+                        assert!(!request_line.contains("dryRun=All"), "{request_line}");
+                        assert_eq!(body.as_ref(), Some(&service_patch));
+                        let failure = serde_json::json!({
+                            "apiVersion": "v1",
+                            "kind": "Status",
+                            "metadata": {},
+                            "status": "Failure",
+                            "message": "admission webhook denied the request",
+                            "reason": "Invalid",
+                            "code": 422
+                        });
+                        reply(stream.get_mut(), "422 Unprocessable Entity", &failure).await;
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        });
+
+        let error = kube.apply_preview(preview).await.unwrap_err().to_string();
+        assert!(
+            error.contains("Applied 1 of 2 resources, then failed on Service prod/web-svc"),
+            "{error}"
+        );
+        assert!(
+            error.contains("admission webhook denied the request"),
+            "{error}"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn apply_preview_rejects_resource_created_after_preview() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = kube::Client::try_from(kube::Config::new(url.parse().unwrap())).unwrap();
+        let kube = KubeClient::from_client(client);
+
+        let preview = ManifestPreview {
+            resources: vec![ManifestResourcePreview {
+                kind: "Service".into(),
+                namespace: "prod".into(),
+                name: "web-svc".into(),
+                diff: String::new(),
+                creating: true,
+                api_version: "v1".into(),
+                resource: builtin_resource("v1", "Service").unwrap().resource,
+                patch: serde_json::json!({
+                    "apiVersion": "v1",
+                    "kind": "Service",
+                    "metadata": {"name": "web-svc", "namespace": "prod"},
+                    "spec": {"ports": [{"port": 80}]}
+                }),
+            }],
+        };
+
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let (request_line, _) = read_request(&mut stream).await;
+            assert!(
+                request_line.starts_with("GET /api/v1/namespaces/prod/services/web-svc "),
+                "{request_line}"
+            );
+            let existing = serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": "web-svc",
+                    "namespace": "prod",
+                    "uid": "service-uid",
+                    "resourceVersion": "9"
+                },
+                "spec": {"ports": [{"port": 80}]}
+            });
+            reply(stream.get_mut(), "200 OK", &existing).await;
+        });
+
+        let error = kube.apply_preview(preview).await.unwrap_err().to_string();
+        assert!(
+            error.contains("Service prod/web-svc appeared after preview. Run dry-run again."),
+            "{error}"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn preview_and_apply_resolve_custom_resources_through_discovery() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = kube::Client::try_from(kube::Config::new(url.parse().unwrap())).unwrap();
+        let kube = KubeClient::from_client(client);
+
+        let expected = serde_json::json!({
+            "apiVersion": "example.com/v1",
+            "kind": "Widget",
+            "metadata": {"name": "demo", "namespace": "prod"},
+            "spec": {"size": 1}
+        });
+        let not_found = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Status",
+            "metadata": {},
+            "status": "Failure",
+            "message": "widgets.example.com \"demo\" not found",
+            "reason": "NotFound",
+            "details": {"name": "demo", "group": "example.com", "kind": "widgets"},
+            "code": 404
+        });
+
+        let server = tokio::spawn(async move {
+            for step in 0..5 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(socket);
+                let (request_line, body) = read_request(&mut stream).await;
+                match step {
+                    0 => {
+                        assert!(
+                            request_line.starts_with("GET /apis/example.com/v1 "),
+                            "{request_line}"
+                        );
+                        let resources = serde_json::json!({
+                            "kind": "APIResourceList",
+                            "apiVersion": "v1",
+                            "groupVersion": "example.com/v1",
+                            "resources": [{
+                                "name": "widgets",
+                                "singularName": "widget",
+                                "namespaced": true,
+                                "kind": "Widget",
+                                "verbs": ["get", "create", "update", "patch"]
+                            }]
+                        });
+                        reply(stream.get_mut(), "200 OK", &resources).await;
+                    }
+                    1 => {
+                        assert!(
+                            request_line.starts_with(
+                                "GET /apis/example.com/v1/namespaces/prod/widgets/demo "
+                            ),
+                            "{request_line}"
+                        );
+                        reply(stream.get_mut(), "404 Not Found", &not_found).await;
+                    }
+                    2 => {
+                        assert!(
+                            request_line.starts_with(
+                                "PATCH /apis/example.com/v1/namespaces/prod/widgets/demo?"
+                            ),
+                            "{request_line}"
+                        );
+                        assert!(request_line.contains("dryRun=All"), "{request_line}");
+                        assert!(
+                            request_line.contains("fieldValidation=Strict"),
+                            "{request_line}"
+                        );
+                        assert_eq!(body.as_ref(), Some(&expected));
+                        let mut response = expected.clone();
+                        response["metadata"]["uid"] = "widget-uid".into();
+                        response["metadata"]["resourceVersion"] = "3".into();
+                        response["metadata"]["creationTimestamp"] = "2026-01-01T00:00:00Z".into();
+                        response["status"] = serde_json::json!({"ready": true});
+                        reply(stream.get_mut(), "200 OK", &response).await;
+                    }
+                    3 => {
+                        assert!(
+                            request_line.starts_with(
+                                "GET /apis/example.com/v1/namespaces/prod/widgets/demo "
+                            ),
+                            "{request_line}"
+                        );
+                        reply(stream.get_mut(), "404 Not Found", &not_found).await;
+                    }
+                    4 => {
+                        assert!(
+                            request_line.starts_with(
+                                "PATCH /apis/example.com/v1/namespaces/prod/widgets/demo?"
+                            ),
+                            "{request_line}"
+                        );
+                        assert!(!request_line.contains("dryRun=All"), "{request_line}");
+                        assert_eq!(body.as_ref(), Some(&expected));
+                        reply(stream.get_mut(), "200 OK", &expected).await;
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        });
+
+        let yaml = "\
+apiVersion: example.com/v1
+kind: Widget
+metadata:
+  name: demo
+spec:
+  size: 1
+";
+        let preview = kube.preview_deployment("prod", yaml).await.unwrap();
+        assert_eq!(preview.resources.len(), 1);
+        let widget = &preview.resources[0];
+        assert_eq!(widget.kind, "Widget");
+        assert_eq!(widget.namespace, "prod");
+        assert_eq!(widget.name, "demo");
+        assert!(widget.creating);
+        assert!(widget.diff.contains("+kind: Widget"), "{}", widget.diff);
+        assert!(widget.diff.contains("+  size: 1"), "{}", widget.diff);
+        assert!(!widget.diff.contains("status:"), "{}", widget.diff);
+        assert!(!widget.diff.contains("resourceVersion"), "{}", widget.diff);
+
+        let applied = kube.apply_preview(preview).await.unwrap();
+        assert_eq!(applied.len(), 1);
+        assert_eq!(applied[0].kind, "Widget");
+        assert_eq!(applied[0].namespace, "prod");
+        assert_eq!(applied[0].name, "demo");
+        assert!(applied[0].creating);
         server.await.unwrap();
     }
 }
