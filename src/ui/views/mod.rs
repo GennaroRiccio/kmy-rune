@@ -2,6 +2,7 @@
 
 pub mod alerts;
 pub mod app_logs;
+pub mod calico;
 pub(crate) mod connections;
 pub mod deployments;
 pub mod endpoints;
@@ -380,6 +381,7 @@ fn sidebar(s: &AppState, t: &tok::Theme) -> El {
                 (Ingresses, "⇥"),
                 (Endpoints, "⋯"),
                 (NetworkPolicies, "◇"),
+                (Calico, "◈"),
                 (Gateways, "⇄"),
                 (HttpRoutes, "↳"),
             ],
@@ -398,7 +400,9 @@ fn sidebar(s: &AppState, t: &tok::Theme) -> El {
     for (group, tabs) in groups {
         let mut section = SidebarSection::new(if compact { "" } else { group }).key(*group);
         for &(tab, icon) in *tabs {
-            if tab.needs_gateway_api() && !s.gateway_api {
+            if (tab.needs_gateway_api() && !s.gateway_api)
+                || (tab.needs_calico() && s.calico.is_none())
+            {
                 continue;
             }
             let label = if compact {
@@ -463,6 +467,7 @@ fn content(s: &AppState, t: &tok::Theme) -> El {
                 NavTab::Ingresses => ingress::view(s, t),
                 NavTab::Endpoints => endpoints::view(s, t),
                 NavTab::NetworkPolicies => network_policies::view(s, t),
+                NavTab::Calico => calico::view(s, t),
                 NavTab::Volumes => volumes::view(s, t),
                 NavTab::Metrics => metrics::view(s, t),
                 NavTab::Connections => connections::view(s, t),

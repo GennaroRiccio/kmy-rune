@@ -18,6 +18,7 @@ use crate::alerting::{Alert, AlertManager};
 use crate::config::AppConfig;
 use crate::kube_client::{
     KubeClient,
+    calico::CalicoSnapshot,
     deployments::{DeploymentDetail, DeploymentSummary},
     events::EventSummary,
     gateway::{GatewaySummary, HttpRouteSummary},
@@ -84,6 +85,8 @@ pub enum Update {
     GatewayApiSupported(bool),
     Gateways(Vec<GatewaySummary>),
     HttpRoutes(Vec<HttpRouteSummary>),
+    /// Read-only Calico snapshot; `None` when Calico is not installed.
+    Calico(Option<CalicoSnapshot>),
     PersistentVolumes(Vec<PvSummary>),
     Claims(Vec<PvcSummary>),
     Events(Vec<EventSummary>),
@@ -218,6 +221,7 @@ async fn serve(mut worker: Worker) {
             let mut ticker = tokio::time::interval(period);
             ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
             let mut gateway_absent = false;
+            let mut calico_absent = false;
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {},
@@ -227,7 +231,14 @@ async fn serve(mut worker: Worker) {
                         _ => {},
                     },
                 }
-                refresh_samples(&backend, &tx, &inputs, &mut gateway_absent).await;
+                refresh_samples(
+                    &backend,
+                    &tx,
+                    &inputs,
+                    &mut gateway_absent,
+                    &mut calico_absent,
+                )
+                .await;
             }
         });
         while let Some(command) = worker.commands.recv().await {
@@ -272,6 +283,7 @@ async fn refresh_samples(
     tx: &mpsc::Sender<Update>,
     inputs: &watch::Inputs,
     gateway_absent: &mut bool,
+    calico_absent: &mut bool,
 ) {
     let send_update = |u| {
         let _ = tx.send(u);
@@ -281,6 +293,9 @@ async fn refresh_samples(
 
     if !*gateway_absent {
         refresh_gateway_api(&backend.kube, tx, gateway_absent).await;
+    }
+    if !*calico_absent {
+        refresh_calico(&backend.kube, tx, calico_absent).await;
     }
 
     backend.metrics.scrape_nodes().await;
@@ -318,6 +333,24 @@ async fn refresh_gateway_api(kube: &KubeClient, tx: &mpsc::Sender<Update>, absen
         // Forbidden is not "absent": a later refresh with better credentials
         // may succeed, so the discovery stays open and only a warning is logged.
         Err(error) => tracing::warn!("gateways: {error}"),
+    }
+}
+
+/// Load read-only Calico summaries when the CRDs are installed.
+///
+/// Like Gateway API discovery, absence is cached after a 404 while permission
+/// or transient failures keep retrying and only log a warning.
+async fn refresh_calico(kube: &KubeClient, tx: &mpsc::Sender<Update>, absent: &mut bool) {
+    let send_update = |u| {
+        let _ = tx.send(u);
+    };
+    match kube.list_calico().await {
+        Ok(Some(snapshot)) => send_update(Update::Calico(Some(snapshot))),
+        Ok(None) => {
+            *absent = true;
+            send_update(Update::Calico(None));
+        }
+        Err(error) => tracing::warn!("calico: {error}"),
     }
 }
 

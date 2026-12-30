@@ -19,6 +19,10 @@ use crate::{
     config::ThemeMode,
     kube_client::{
         KubeClient,
+        calico::{
+            CalicoBgpConfig, CalicoBgpPeer, CalicoInstallation, CalicoIpPool, CalicoIpamBlock,
+            CalicoPolicy, CalicoSnapshot,
+        },
         deployments::{DeploymentDetail, DeploymentSummary},
         events::{EventSummary, EventType},
         gateway::{GatewaySummary, HttpRouteSummary},
@@ -65,6 +69,7 @@ pub enum NavTab {
     Ingresses,
     Endpoints,
     NetworkPolicies,
+    Calico,
     Volumes,
     Metrics,
     Connections,
@@ -118,8 +123,9 @@ impl NavTab {
     /// Tabs in sidebar order.
     ///
     /// `Gateways` and `HttpRoutes` only render when the cluster exposes the
-    /// Gateway API; see [`NavTab::needs_gateway_api`].
-    pub const ALL: [NavTab; 24] = [
+    /// Gateway API; see [`NavTab::needs_gateway_api`]. `Calico` only renders
+    /// when Calico CRDs are detected; see [`NavTab::needs_calico`].
+    pub const ALL: [NavTab; 25] = [
         NavTab::Overview,
         NavTab::Nodes,
         NavTab::Namespaces,
@@ -133,6 +139,7 @@ impl NavTab {
         NavTab::Ingresses,
         NavTab::Endpoints,
         NavTab::NetworkPolicies,
+        NavTab::Calico,
         NavTab::Volumes,
         NavTab::Metrics,
         NavTab::Connections,
@@ -161,6 +168,7 @@ impl NavTab {
             NavTab::Ingresses => "Ingresses",
             NavTab::Endpoints => "Endpoints",
             NavTab::NetworkPolicies => "Network Policies",
+            NavTab::Calico => "Calico",
             NavTab::Volumes => "Volumes",
             NavTab::Metrics => "Metrics",
             NavTab::Connections => "Connections",
@@ -178,6 +186,11 @@ impl NavTab {
     /// Tabs that only make sense when the Gateway API CRDs are installed.
     pub fn needs_gateway_api(self) -> bool {
         matches!(self, NavTab::Gateways | NavTab::HttpRoutes)
+    }
+
+    /// Tabs that only make sense when Calico CRDs are installed.
+    pub fn needs_calico(self) -> bool {
+        matches!(self, NavTab::Calico)
     }
 }
 
@@ -231,6 +244,10 @@ pub struct AppState {
     pub gateways: Vec<GatewaySummary>,
     pub http_routes: Vec<HttpRouteSummary>,
     pub gateway_api: bool,
+
+    // --- Calico (optional; None when the CRDs are absent) ---
+    pub calico: Option<CalicoSnapshot>,
+    pub selected_calico_policy: Option<String>,
 
     // --- detail panel ---
     pub selected_pod: Option<String>,
@@ -741,6 +758,8 @@ impl AppState {
             gateways: Vec::new(),
             http_routes: Vec::new(),
             gateway_api: false,
+            calico: None,
+            selected_calico_policy: None,
             pvs: Vec::new(),
             pvcs: Vec::new(),
             events: Vec::new(),
@@ -973,6 +992,27 @@ impl AppState {
             }
             Update::Gateways(gateways) => self.gateways = gateways,
             Update::HttpRoutes(routes) => self.http_routes = routes,
+            Update::Calico(snapshot) => {
+                let supported = snapshot.is_some();
+                self.calico = snapshot;
+                if !supported && self.active_tab.needs_calico() {
+                    self.active_tab = NavTab::Overview;
+                }
+                let selection_exists =
+                    self.selected_calico_policy
+                        .as_ref()
+                        .is_some_and(|selected| {
+                            self.calico.as_ref().is_some_and(|snapshot| {
+                                snapshot
+                                    .policies
+                                    .iter()
+                                    .any(|policy| &policy.id() == selected)
+                            })
+                        });
+                if !selection_exists {
+                    self.selected_calico_policy = None;
+                }
+            }
             Update::PersistentVolumes(pvs) => self.pvs = pvs,
             Update::Claims(pvcs) => self.pvcs = pvcs,
             Update::Events(events) => {
@@ -1599,7 +1639,10 @@ impl AppState {
         let query = self.palette_query.text.trim().to_lowercase();
         let mut entries: Vec<PaletteEntry> = NavTab::ALL
             .into_iter()
-            .filter(|tab| !tab.needs_gateway_api() || self.gateway_api)
+            .filter(|tab| {
+                (!tab.needs_gateway_api() || self.gateway_api)
+                    && (!tab.needs_calico() || self.calico.is_some())
+            })
             .map(|tab| PaletteEntry {
                 label: format!("Go to {}", tab.label()),
                 hint: "Navigate".into(),
@@ -1816,6 +1859,171 @@ impl AppState {
                     .any(|backend| backend.to_lowercase().contains(&q));
             ns_match && q_match
         })
+    }
+
+    /// The operator Installation summary, when Calico is installed via operator.
+    pub fn calico_installation(&self) -> Option<&CalicoInstallation> {
+        self.calico.as_ref()?.installation.as_ref()
+    }
+
+    /// Calico system pods from the watched pod list.
+    pub fn calico_component_pods(&self) -> impl Iterator<Item = &PodSummary> {
+        self.pods.iter().filter(|pod| {
+            pod.namespace == "calico-system"
+                || pod.namespace == "tigera-system"
+                || pod.name.starts_with("calico-")
+        })
+    }
+
+    /// Filter Calico policies by namespace and search query.
+    pub fn filtered_calico_policies(&self) -> impl Iterator<Item = &CalicoPolicy> {
+        let ns = self.selected_namespace.as_deref();
+        let q = self.search_query.to_lowercase();
+        self.calico
+            .iter()
+            .flat_map(|snapshot| snapshot.policies.iter())
+            .filter(move |policy| {
+                let ns_match = ns.is_none_or(|n| {
+                    policy.namespace.as_deref() == Some(n) || policy.namespace.is_none()
+                });
+                let q_match = q.is_empty()
+                    || policy.name.to_lowercase().contains(&q)
+                    || policy.kind.to_lowercase().contains(&q)
+                    || policy
+                        .namespace
+                        .as_deref()
+                        .unwrap_or("global")
+                        .to_lowercase()
+                        .contains(&q)
+                    || policy.tier.to_lowercase().contains(&q)
+                    || policy
+                        .selector
+                        .as_ref()
+                        .is_some_and(|selector| selector.to_lowercase().contains(&q))
+                    || policy
+                        .namespace_selector
+                        .as_ref()
+                        .is_some_and(|selector| selector.to_lowercase().contains(&q))
+                    || policy
+                        .policy_types
+                        .iter()
+                        .any(|policy_type| policy_type.to_lowercase().contains(&q))
+                    || policy
+                        .ingress
+                        .iter()
+                        .chain(policy.egress.iter())
+                        .any(|rule| rule.to_lowercase().contains(&q));
+                ns_match && q_match
+            })
+    }
+
+    /// The Calico policy open in the detail panel.
+    pub fn selected_calico_policy_summary(&self) -> Option<&CalicoPolicy> {
+        let selected = self.selected_calico_policy.as_deref()?;
+        self.calico
+            .as_ref()?
+            .policies
+            .iter()
+            .find(|policy| policy.id() == selected)
+    }
+
+    /// Filter Calico IP pools by search query.
+    pub fn filtered_calico_pools(&self) -> impl Iterator<Item = &CalicoIpPool> {
+        let q = self.search_query.to_lowercase();
+        self.calico
+            .iter()
+            .flat_map(|snapshot| snapshot.pools.iter())
+            .filter(move |pool| {
+                q.is_empty()
+                    || pool.name.to_lowercase().contains(&q)
+                    || pool.cidr.to_lowercase().contains(&q)
+                    || pool
+                        .assignment_mode
+                        .as_ref()
+                        .is_some_and(|mode| mode.to_lowercase().contains(&q))
+                    || pool
+                        .node_selector
+                        .as_ref()
+                        .is_some_and(|selector| selector.to_lowercase().contains(&q))
+                    || pool
+                        .encapsulation
+                        .as_ref()
+                        .is_some_and(|encapsulation| encapsulation.to_lowercase().contains(&q))
+                    || pool
+                        .allowed_uses
+                        .iter()
+                        .any(|usage| usage.to_lowercase().contains(&q))
+            })
+    }
+
+    /// Filter Calico IPAM blocks by search query.
+    pub fn filtered_calico_ipam_blocks(&self) -> impl Iterator<Item = &CalicoIpamBlock> {
+        let q = self.search_query.to_lowercase();
+        self.calico
+            .iter()
+            .flat_map(|snapshot| snapshot.ipam_blocks.iter())
+            .filter(move |block| {
+                q.is_empty()
+                    || block.cidr.to_lowercase().contains(&q)
+                    || block
+                        .node
+                        .as_ref()
+                        .is_some_and(|node| node.to_lowercase().contains(&q))
+                    || block
+                        .state
+                        .as_ref()
+                        .is_some_and(|state| state.to_lowercase().contains(&q))
+            })
+    }
+
+    /// Filter Calico BGP configurations by search query.
+    pub fn filtered_calico_bgp_configs(&self) -> impl Iterator<Item = &CalicoBgpConfig> {
+        let q = self.search_query.to_lowercase();
+        self.calico
+            .iter()
+            .flat_map(|snapshot| snapshot.bgp_configs.iter())
+            .filter(move |config| {
+                q.is_empty()
+                    || config.name.to_lowercase().contains(&q)
+                    || config
+                        .log_level
+                        .as_ref()
+                        .is_some_and(|level| level.to_lowercase().contains(&q))
+                    || config
+                        .as_number
+                        .is_some_and(|asn| asn.to_string().contains(&q))
+            })
+    }
+
+    /// Filter Calico BGP peers by search query.
+    pub fn filtered_calico_bgp_peers(&self) -> impl Iterator<Item = &CalicoBgpPeer> {
+        let q = self.search_query.to_lowercase();
+        self.calico
+            .iter()
+            .flat_map(|snapshot| snapshot.bgp_peers.iter())
+            .filter(move |peer| {
+                q.is_empty()
+                    || peer.name.to_lowercase().contains(&q)
+                    || peer
+                        .node
+                        .as_ref()
+                        .is_some_and(|node| node.to_lowercase().contains(&q))
+                    || peer
+                        .peer_ip
+                        .as_ref()
+                        .is_some_and(|ip| ip.to_lowercase().contains(&q))
+                    || peer
+                        .as_number
+                        .is_some_and(|asn| asn.to_string().contains(&q))
+                    || peer
+                        .node_selector
+                        .as_ref()
+                        .is_some_and(|selector| selector.to_lowercase().contains(&q))
+                    || peer
+                        .peer_selector
+                        .as_ref()
+                        .is_some_and(|selector| selector.to_lowercase().contains(&q))
+            })
     }
 
     /// The NetworkPolicy open in the detail panel.
@@ -3530,6 +3738,231 @@ mod tests {
         state.apply(Update::GatewayApiSupported(false));
         assert!(!state.gateway_api);
         assert_eq!(state.active_tab, NavTab::Overview);
+    }
+
+    fn calico_snapshot() -> CalicoSnapshot {
+        CalicoSnapshot {
+            installation: Some(CalicoInstallation {
+                name: "default".into(),
+                variant: Some("Calico".into()),
+                bgp: Some("Disabled".into()),
+                encapsulation: None,
+            }),
+            pools: vec![CalicoIpPool {
+                name: "default-ipv4-ippool".into(),
+                cidr: "10.244.0.0/16".into(),
+                block_size: Some(26),
+                nat_outgoing: Some(true),
+                assignment_mode: Some("Automatic".into()),
+                allowed_uses: vec!["Workload".into(), "Tunnel".into()],
+                node_selector: Some("all()".into()),
+                encapsulation: None,
+                disabled: false,
+                age_secs: 60,
+            }],
+            ipam_blocks: vec![CalicoIpamBlock {
+                cidr: "10.244.0.0/26".into(),
+                node: Some("worker-1".into()),
+                state: Some("confirmed".into()),
+                allocated: 2,
+                total: 16,
+                age_secs: 30,
+            }],
+            policies: vec![
+                CalicoPolicy {
+                    kind: "GlobalNetworkPolicy".into(),
+                    namespace: None,
+                    name: "allow-web".into(),
+                    tier: "default".into(),
+                    order: Some(10.0),
+                    selector: Some("app == 'web'".into()),
+                    namespace_selector: None,
+                    policy_types: vec!["Ingress".into(), "Egress".into()],
+                    ingress: vec!["Allow from selector=app == 'client'".into()],
+                    egress: vec!["Deny to nets=10.0.0.0/8".into()],
+                    age_secs: 120,
+                },
+                CalicoPolicy {
+                    kind: "NetworkPolicy".into(),
+                    namespace: Some("prod".into()),
+                    name: "web".into(),
+                    tier: "security".into(),
+                    order: None,
+                    selector: Some("app == 'web'".into()),
+                    namespace_selector: Some("projectcalico.org/name == 'prod'".into()),
+                    policy_types: vec!["Ingress".into()],
+                    ingress: Vec::new(),
+                    egress: Vec::new(),
+                    age_secs: 120,
+                },
+            ],
+            bgp_configs: vec![CalicoBgpConfig {
+                name: "default".into(),
+                as_number: Some(64512),
+                node_to_node_mesh_enabled: Some(false),
+                log_level: Some("Info".into()),
+                age_secs: 120,
+            }],
+            bgp_peers: vec![CalicoBgpPeer {
+                name: "rack-1".into(),
+                node: Some("worker-1".into()),
+                peer_ip: Some("192.0.2.10".into()),
+                as_number: Some(65001),
+                source_address: None,
+                node_selector: Some("rack == '1'".into()),
+                peer_selector: None,
+                age_secs: 120,
+            }],
+        }
+    }
+
+    #[test]
+    fn calico_state_filters_policies_and_clears_stale_selection() {
+        let mut state = test_state();
+        let snapshot = calico_snapshot();
+        assert!(
+            !state
+                .palette_entries()
+                .iter()
+                .any(|entry| entry.action == PaletteAction::Navigate(NavTab::Calico))
+        );
+        state.apply(Update::Calico(Some(snapshot.clone())));
+        assert!(
+            state
+                .palette_entries()
+                .iter()
+                .any(|entry| entry.action == PaletteAction::Navigate(NavTab::Calico))
+        );
+
+        state.search_query = "egress".into();
+        assert_eq!(state.filtered_calico_policies().count(), 1);
+        state.search_query = "app == 'web'".into();
+        assert_eq!(state.filtered_calico_policies().count(), 2);
+        state.search_query.clear();
+        state.selected_namespace = Some("prod".into());
+        assert_eq!(state.filtered_calico_policies().count(), 2);
+        state.selected_namespace = Some("staging".into());
+        assert_eq!(state.filtered_calico_policies().count(), 1);
+
+        let global_id = snapshot.policies[0].id();
+        state.selected_calico_policy = Some(global_id.clone());
+        assert_eq!(
+            state
+                .selected_calico_policy_summary()
+                .map(|p| p.name.as_str()),
+            Some("allow-web")
+        );
+        let mut without_global = snapshot.clone();
+        without_global
+            .policies
+            .retain(|policy| policy.id() != global_id);
+        state.apply(Update::Calico(Some(without_global)));
+        assert!(state.selected_calico_policy.is_none());
+
+        state.pods = vec![
+            pod("calico-node-abc", "calico-system"),
+            pod("web-0", "prod"),
+        ];
+        assert_eq!(state.calico_component_pods().count(), 1);
+        assert_eq!(
+            state
+                .calico_installation()
+                .and_then(|installation| installation.bgp.as_deref()),
+            Some("Disabled")
+        );
+
+        state.search_query = "tunnel".into();
+        assert_eq!(state.filtered_calico_pools().count(), 1);
+        state.search_query = "worker".into();
+        assert_eq!(state.filtered_calico_ipam_blocks().count(), 1);
+        assert_eq!(state.filtered_calico_bgp_peers().count(), 1);
+        state.search_query = "64512".into();
+        assert_eq!(state.filtered_calico_bgp_configs().count(), 1);
+
+        state.active_tab = NavTab::Calico;
+        state.apply(Update::Calico(None));
+        assert_eq!(state.active_tab, NavTab::Overview);
+    }
+
+    #[test]
+    fn calico_view_renders_read_only_overview_and_policy_detail() {
+        let mut state = test_state();
+        state.pods = vec![
+            pod("calico-node-abc", "calico-system"),
+            pod("web-0", "prod"),
+        ];
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::ui::views::root_view,
+            (1400.0, 1600.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.find("Calico").is_none());
+
+        rt.update(|st, _| st.apply(Update::Calico(Some(calico_snapshot()))));
+        rt.frame(0.0);
+        rt.frame(0.3);
+        let (x, y) = rt.find("Calico").expect("Calico sidebar entry");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        rt.frame(0.3);
+        assert_eq!(rt.state.active_tab, NavTab::Calico);
+        assert!(rt.find("calico-pool-default-ipv4-ippool").is_some());
+        assert!(rt.find("calico-block-10.244.0.0/26").is_some());
+        assert!(
+            rt.find("calico-pod-calico-system/calico-node-abc")
+                .is_some()
+        );
+
+        let texts: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter_map(|element| element.text)
+            .collect();
+        for expected in [
+            "read-only",
+            "Disabled",
+            "Encapsulation",
+            "unset",
+            "10.244.0.0/16",
+            "IPAM blocks",
+            "Policies",
+            "BGP configurations",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing {expected:?} in {texts:?}"
+            );
+        }
+
+        let key = "calico-policy-GlobalNetworkPolicy::allow-web";
+        let (x, y) = rt.find(key).expect("policy row");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        rt.frame(0.3);
+        assert_eq!(
+            rt.state.selected_calico_policy.as_deref(),
+            Some("GlobalNetworkPolicy::allow-web")
+        );
+        assert!(rt.find("detail-panel").is_some());
+        let texts: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter_map(|element| element.text)
+            .collect();
+        for expected in [
+            "GlobalNetworkPolicy · allow-web",
+            "Allow from selector=app == 'client'",
+            "Deny to nets=10.0.0.0/8",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing {expected:?} in {texts:?}"
+            );
+        }
     }
 
     fn cmap(name: &str, ns: &str, keys: &[&str]) -> ConfigMapSummary {
