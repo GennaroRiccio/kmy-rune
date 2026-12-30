@@ -23,6 +23,7 @@ use crate::kube_client::{
     events::EventSummary,
     gateway::{GatewaySummary, HttpRouteSummary},
     logs::LogLine,
+    manifest::resource_ref,
     namespaces::NamespaceDetail,
     namespaces::NamespaceSummary,
     networking::{EndpointSummary, IngressSummary},
@@ -536,25 +537,37 @@ async fn handle_command(
             kind,
             namespace,
             name,
-        } => backend
-            .kube
-            .delete_resource(kind, &namespace, &name)
-            .await
-            .map(|()| format!("deleted {} {namespace}/{name}", kind.label())),
+        } => {
+            let result = backend.kube.delete_resource(kind, &namespace, &name).await;
+            if result.is_ok() && kind.is_calico() {
+                let mut absent = false;
+                refresh_calico(&backend.kube, &worker.updates, &mut absent).await;
+            }
+            result.map(|()| {
+                format!(
+                    "deleted {} {}",
+                    kind.label(),
+                    resource_ref(kind, &namespace, &name)
+                )
+            })
+        }
         UiEvent::ApplyManifestEdit { request, preview } => {
             match backend.kube.apply_manifest_edit(preview).await {
                 Ok(resource) => {
                     send_update(Update::ManifestEditApplied { request });
+                    if resource.kind.is_calico() {
+                        let mut absent = false;
+                        refresh_calico(&backend.kube, &worker.updates, &mut absent).await;
+                    }
                     Ok(format!(
-                        "{} {} {}/{}",
+                        "{} {} {}",
                         if resource.creating {
                             "created"
                         } else {
                             "updated"
                         },
                         resource.kind.label(),
-                        resource.namespace,
-                        resource.name
+                        resource_ref(resource.kind, &resource.namespace, &resource.name)
                     ))
                 }
                 Err(error) => {

@@ -1225,8 +1225,9 @@ impl AppState {
         self.confirm_dialog = Some(ConfirmDialogState {
             title: format!("Delete {}", kind.label()),
             message: format!(
-                "Delete {} {namespace}/{name}? Kubernetes will clean up owned resources using the default propagation policy. This cannot be undone.",
-                kind.label()
+                "Delete {} {}? Kubernetes will clean up owned resources using the default propagation policy. This cannot be undone.",
+                kind.label(),
+                crate::kube_client::manifest::resource_ref(kind, namespace, name)
             ),
             confirm_label: "Delete".into(),
             cancel_label: "Cancel".into(),
@@ -3886,7 +3887,7 @@ mod tests {
 
     #[test]
     fn calico_view_renders_read_only_overview_and_policy_detail() {
-        let mut state = test_state();
+        let (mut state, mut commands) = test_state_with_commands();
         state.pods = vec![
             pod("calico-node-abc", "calico-system"),
             pod("web-0", "prod"),
@@ -3922,7 +3923,7 @@ mod tests {
             .filter_map(|element| element.text)
             .collect();
         for expected in [
-            "read-only",
+            "safe edits · dry-run",
             "Disabled",
             "Encapsulation",
             "unset",
@@ -3963,6 +3964,56 @@ mod tests {
                 "missing {expected:?} in {texts:?}"
             );
         }
+
+        let (x, y) = rt.find("create-IPPool").expect("create IPPool action");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        let editor = rt.state.manifest_editor.as_ref().expect("IPPool editor");
+        assert_eq!(editor.kind, EditableKind::IpPool);
+        assert_eq!(editor.namespace, "");
+        rt.update(|st, _| st.manifest_editor = None);
+        rt.frame(0.0);
+
+        let (x, y) = rt
+            .find("edit-GlobalNetworkPolicy:allow-web")
+            .expect("edit global policy action");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        let editor = rt.state.manifest_editor.as_ref().expect("policy editor");
+        assert_eq!(editor.kind, EditableKind::GlobalNetworkPolicy);
+        assert_eq!(editor.namespace, "");
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            UiEvent::LoadManifestForEdit { kind: EditableKind::GlobalNetworkPolicy, namespace, name, .. }
+                if namespace.is_empty() && name == "allow-web"
+        ));
+        rt.update(|st, _| st.manifest_editor = None);
+        rt.frame(0.0);
+
+        let (x, y) = rt
+            .find("delete-GlobalNetworkPolicy:allow-web")
+            .expect("delete global policy action");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        let dialog = rt
+            .state
+            .confirm_dialog
+            .as_ref()
+            .expect("delete confirmation");
+        assert!(
+            dialog
+                .message
+                .contains("Delete GlobalNetworkPolicy allow-web?")
+        );
+        assert!(!dialog.message.contains(" /"));
+        assert!(matches!(
+            &dialog.action,
+            ConfirmAction::DeleteResource { kind: EditableKind::GlobalNetworkPolicy, namespace, name }
+                if namespace.is_empty() && name == "allow-web"
+        ));
     }
 
     fn cmap(name: &str, ns: &str, keys: &[&str]) -> ConfigMapSummary {

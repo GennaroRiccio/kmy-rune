@@ -1,4 +1,8 @@
-//! Manifest CRUD and versioned JSON merge patches for namespaced objects.
+//! Manifest CRUD and versioned JSON merge patches for editable resources.
+//!
+//! Built-in Kubernetes kinds and manageable Calico resources are both edited
+//! through the same dry-run and `resourceVersion`-pinned flow. Calico writes
+//! use `projectcalico.org/v3`, never the internal `crd.projectcalico.org` CRDs.
 
 use kube::{
     Api, ResourceExt,
@@ -11,7 +15,7 @@ use tracing::instrument;
 use super::KubeClient;
 use crate::error::{Error, Result};
 
-/// Namespaced resource kinds supported by the manifest editor and CRUD commands.
+/// Resource kinds supported by the manifest editor and CRUD commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditableKind {
     Pod,
@@ -22,10 +26,18 @@ pub enum EditableKind {
     DaemonSet,
     Job,
     CronJob,
+    NetworkPolicy,
+    GlobalNetworkPolicy,
+    StagedNetworkPolicy,
+    StagedGlobalNetworkPolicy,
+    StagedKubernetesNetworkPolicy,
+    IpPool,
+    BgpConfiguration,
+    BgpPeer,
 }
 
 impl EditableKind {
-    /// Kubernetes `Kind`.
+    /// Kubernetes or Calico CRD `Kind`.
     pub fn label(self) -> &'static str {
         match self {
             Self::Pod => "Pod",
@@ -36,6 +48,14 @@ impl EditableKind {
             Self::DaemonSet => "DaemonSet",
             Self::Job => "Job",
             Self::CronJob => "CronJob",
+            Self::NetworkPolicy => "NetworkPolicy",
+            Self::GlobalNetworkPolicy => "GlobalNetworkPolicy",
+            Self::StagedNetworkPolicy => "StagedNetworkPolicy",
+            Self::StagedGlobalNetworkPolicy => "StagedGlobalNetworkPolicy",
+            Self::StagedKubernetesNetworkPolicy => "StagedKubernetesNetworkPolicy",
+            Self::IpPool => "IPPool",
+            Self::BgpConfiguration => "BGPConfiguration",
+            Self::BgpPeer => "BGPPeer",
         }
     }
 
@@ -49,6 +69,14 @@ impl EditableKind {
             Self::DaemonSet => "daemonsets",
             Self::Job => "jobs",
             Self::CronJob => "cronjobs",
+            Self::NetworkPolicy => "networkpolicies",
+            Self::GlobalNetworkPolicy => "globalnetworkpolicies",
+            Self::StagedNetworkPolicy => "stagednetworkpolicies",
+            Self::StagedGlobalNetworkPolicy => "stagedglobalnetworkpolicies",
+            Self::StagedKubernetesNetworkPolicy => "stagedkubernetesnetworkpolicies",
+            Self::IpPool => "ippools",
+            Self::BgpConfiguration => "bgpconfigurations",
+            Self::BgpPeer => "bgppeers",
         }
     }
 
@@ -57,6 +85,14 @@ impl EditableKind {
             Self::Pod | Self::Service | Self::ConfigMap | Self::Secret => ("", "v1"),
             Self::StatefulSet | Self::DaemonSet => ("apps", "v1"),
             Self::Job | Self::CronJob => ("batch", "v1"),
+            Self::NetworkPolicy
+            | Self::GlobalNetworkPolicy
+            | Self::StagedNetworkPolicy
+            | Self::StagedGlobalNetworkPolicy
+            | Self::StagedKubernetesNetworkPolicy
+            | Self::IpPool
+            | Self::BgpConfiguration
+            | Self::BgpPeer => ("projectcalico.org", "v3"),
         }
     }
 
@@ -66,6 +102,53 @@ impl EditableKind {
             Self::Pod | Self::Service | Self::ConfigMap | Self::Secret => "v1",
             Self::StatefulSet | Self::DaemonSet => "apps/v1",
             Self::Job | Self::CronJob => "batch/v1",
+            Self::NetworkPolicy
+            | Self::GlobalNetworkPolicy
+            | Self::StagedNetworkPolicy
+            | Self::StagedGlobalNetworkPolicy
+            | Self::StagedKubernetesNetworkPolicy
+            | Self::IpPool
+            | Self::BgpConfiguration
+            | Self::BgpPeer => "projectcalico.org/v3",
+        }
+    }
+
+    /// Whether the resource lives in a namespace.
+    pub fn is_namespaced(self) -> bool {
+        !matches!(
+            self,
+            Self::GlobalNetworkPolicy
+                | Self::StagedGlobalNetworkPolicy
+                | Self::IpPool
+                | Self::BgpConfiguration
+                | Self::BgpPeer
+        )
+    }
+
+    /// Whether this is a Calico resource edited through `projectcalico.org/v3`.
+    pub fn is_calico(self) -> bool {
+        matches!(
+            self,
+            Self::NetworkPolicy
+                | Self::GlobalNetworkPolicy
+                | Self::StagedNetworkPolicy
+                | Self::StagedGlobalNetworkPolicy
+                | Self::StagedKubernetesNetworkPolicy
+                | Self::IpPool
+                | Self::BgpConfiguration
+                | Self::BgpPeer
+        )
+    }
+
+    /// Map a Calico policy kind to its editable manifest kind.
+    pub fn from_calico_policy_kind(kind: &str) -> Option<Self> {
+        match kind {
+            "NetworkPolicy" => Some(Self::NetworkPolicy),
+            "GlobalNetworkPolicy" => Some(Self::GlobalNetworkPolicy),
+            "StagedNetworkPolicy" => Some(Self::StagedNetworkPolicy),
+            "StagedGlobalNetworkPolicy" => Some(Self::StagedGlobalNetworkPolicy),
+            "StagedKubernetesNetworkPolicy" => Some(Self::StagedKubernetesNetworkPolicy),
+            _ => None,
         }
     }
 
@@ -77,6 +160,15 @@ impl EditableKind {
     /// Whether this kind can be deleted from the UI.
     pub fn supports_delete(self) -> bool {
         self.supports_create()
+    }
+}
+
+/// Human-readable reference used in dialogs, toasts and button keys.
+pub fn resource_ref(kind: EditableKind, namespace: &str, name: &str) -> String {
+    if kind.is_namespaced() {
+        format!("{namespace}/{name}")
+    } else {
+        name.to_owned()
     }
 }
 
@@ -138,33 +230,50 @@ pub struct AppliedManifest {
     pub creating: bool,
 }
 
-/// Starting manifest for a new namespaced resource.
+/// Starting manifest for a new editable resource.
 pub fn create_template(kind: EditableKind, namespace: &str) -> String {
-    let (api_version, body) = match kind {
-        EditableKind::ConfigMap => ("v1", "data:\n  key: value\n"),
-        EditableKind::Secret => ("v1", "type: Opaque\nstringData:\n  key: value\n"),
-        EditableKind::StatefulSet => (
-            "apps/v1",
-            "spec:\n  serviceName: app\n  replicas: 1\n  selector:\n    matchLabels:\n      app: app\n  template:\n    metadata:\n      labels:\n        app: app\n    spec:\n      containers:\n        - name: app\n          image: nginx:1.27\n",
-        ),
-        EditableKind::DaemonSet => (
-            "apps/v1",
-            "spec:\n  selector:\n    matchLabels:\n      app: app\n  template:\n    metadata:\n      labels:\n        app: app\n    spec:\n      containers:\n        - name: app\n          image: nginx:1.27\n",
-        ),
-        EditableKind::Job => (
-            "batch/v1",
-            "spec:\n  template:\n    spec:\n      restartPolicy: Never\n      containers:\n        - name: job\n          image: busybox:1.36\n          command: [\"sh\", \"-c\", \"echo done\"]\n",
-        ),
-        EditableKind::CronJob => (
-            "batch/v1",
-            "spec:\n  schedule: \"*/5 * * * *\"\n  jobTemplate:\n    spec:\n      template:\n        spec:\n          restartPolicy: Never\n          containers:\n            - name: job\n              image: busybox:1.36\n              command: [\"sh\", \"-c\", \"echo done\"]\n",
-        ),
+    let body = match kind {
+        EditableKind::ConfigMap => "data:\n  key: value\n",
+        EditableKind::Secret => "type: Opaque\nstringData:\n  key: value\n",
+        EditableKind::StatefulSet => {
+            "spec:\n  serviceName: app\n  replicas: 1\n  selector:\n    matchLabels:\n      app: app\n  template:\n    metadata:\n      labels:\n        app: app\n    spec:\n      containers:\n        - name: app\n          image: nginx:1.27\n"
+        }
+        EditableKind::DaemonSet => {
+            "spec:\n  selector:\n    matchLabels:\n      app: app\n  template:\n    metadata:\n      labels:\n        app: app\n    spec:\n      containers:\n        - name: app\n          image: nginx:1.27\n"
+        }
+        EditableKind::Job => {
+            "spec:\n  template:\n    spec:\n      restartPolicy: Never\n      containers:\n        - name: job\n          image: busybox:1.36\n          command: [\"sh\", \"-c\", \"echo done\"]\n"
+        }
+        EditableKind::CronJob => {
+            "spec:\n  schedule: \"*/5 * * * *\"\n  jobTemplate:\n    spec:\n      template:\n        spec:\n          restartPolicy: Never\n          containers:\n            - name: job\n              image: busybox:1.36\n              command: [\"sh\", \"-c\", \"echo done\"]\n"
+        }
+        EditableKind::NetworkPolicy
+        | EditableKind::GlobalNetworkPolicy
+        | EditableKind::StagedNetworkPolicy
+        | EditableKind::StagedGlobalNetworkPolicy
+        | EditableKind::StagedKubernetesNetworkPolicy => {
+            "spec:\n  selector: all()\n  types:\n    - Ingress\n  ingress:\n    - action: Allow\n"
+        }
+        EditableKind::IpPool => {
+            "spec:\n  cidr: 10.0.0.0/16\n  blockSize: 26\n  natOutgoing: true\n"
+        }
+        EditableKind::BgpConfiguration => "spec:\n  asNumber: 64512\n",
+        EditableKind::BgpPeer => "spec:\n  peerIP: 192.0.2.1\n  asNumber: 64512\n",
         EditableKind::Pod | EditableKind::Service => return String::new(),
     };
-    format!(
-        "apiVersion: {api_version}\nkind: {}\nmetadata:\n  name: \"\"\n  namespace: {namespace}\n{body}",
-        kind.label()
-    )
+    if kind.is_namespaced() {
+        format!(
+            "apiVersion: {}\nkind: {}\nmetadata:\n  name: \"\"\n  namespace: {namespace}\n{body}",
+            kind.api_version(),
+            kind.label()
+        )
+    } else {
+        format!(
+            "apiVersion: {}\nkind: {}\nmetadata:\n  name: \"\"\n{body}",
+            kind.api_version(),
+            kind.label()
+        )
+    }
 }
 
 impl KubeClient {
@@ -177,7 +286,11 @@ impl KubeClient {
             kind: kind.label().into(),
             plural: kind.plural().into(),
         };
-        Api::namespaced_with(self.client().clone(), namespace, &resource)
+        if kind.is_namespaced() {
+            Api::namespaced_with(self.client().clone(), namespace, &resource)
+        } else {
+            Api::all_with(self.client().clone(), &resource)
+        }
     }
 
     /// Keep the version outside the editable YAML for both patch requests.
@@ -308,7 +421,7 @@ impl KubeClient {
         })
     }
 
-    /// Delete one namespaced object with Kubernetes' default propagation policy.
+    /// Delete one object with Kubernetes' default propagation policy.
     #[instrument(skip(self))]
     pub async fn delete_resource(
         &self,
@@ -395,12 +508,26 @@ fn parse_manifest(
         })
         .ok_or_else(|| Error::InvalidResource("Missing or invalid metadata.name".into()))?
         .to_owned();
-    if !patch["metadata"]["namespace"].is_null() && patch["metadata"]["namespace"] != namespace {
-        return Err(Error::InvalidResource(format!(
-            "metadata.namespace must match {namespace}"
-        )));
+    if kind.is_namespaced() {
+        if !patch["metadata"]["namespace"].is_null() && patch["metadata"]["namespace"] != namespace
+        {
+            return Err(Error::InvalidResource(format!(
+                "metadata.namespace must match {namespace}"
+            )));
+        }
+        patch["metadata"]["namespace"] = namespace.into();
+    } else {
+        let declared = &patch["metadata"]["namespace"];
+        if !declared.is_null() && declared.as_str() != Some("") {
+            return Err(Error::InvalidResource(format!(
+                "{} is cluster-scoped and must not set metadata.namespace",
+                kind.label()
+            )));
+        }
+        if let Some(metadata) = patch.get_mut("metadata").and_then(Value::as_object_mut) {
+            metadata.remove("namespace");
+        }
     }
-    patch["metadata"]["namespace"] = namespace.into();
     clean_manifest(&mut patch);
     Ok((name, patch))
 }
@@ -763,6 +890,253 @@ status:
         let applied = kube.apply_manifest_edit(preview).await.unwrap();
         assert!(applied.creating);
         assert_eq!(applied.kind, EditableKind::StatefulSet);
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn calico_templates_and_scopes_match_projectcalico_v3() {
+        for kind in [
+            EditableKind::NetworkPolicy,
+            EditableKind::GlobalNetworkPolicy,
+            EditableKind::StagedNetworkPolicy,
+            EditableKind::StagedGlobalNetworkPolicy,
+            EditableKind::StagedKubernetesNetworkPolicy,
+            EditableKind::IpPool,
+            EditableKind::BgpConfiguration,
+            EditableKind::BgpPeer,
+        ] {
+            assert!(kind.is_calico());
+            assert_eq!(kind.api_version(), "projectcalico.org/v3");
+            let draft = create_template(kind, "prod").replace("name: \"\"", "name: demo");
+            assert!(draft.contains("apiVersion: projectcalico.org/v3"));
+            if kind.is_namespaced() {
+                assert!(draft.contains("namespace: prod"), "{draft}");
+            } else {
+                assert!(!draft.contains("namespace:"), "{draft}");
+            }
+            let (name, value) = parse_manifest_create(kind, "prod", &draft).unwrap();
+            assert_eq!(name, "demo");
+            assert_eq!(value["apiVersion"], "projectcalico.org/v3");
+            assert_eq!(value["kind"], kind.label());
+            if kind.is_namespaced() {
+                assert_eq!(value["metadata"]["namespace"], "prod");
+            } else {
+                assert!(value["metadata"].get("namespace").is_none(), "{draft}");
+            }
+        }
+        assert_eq!(
+            EditableKind::from_calico_policy_kind("GlobalNetworkPolicy"),
+            Some(EditableKind::GlobalNetworkPolicy)
+        );
+        assert_eq!(EditableKind::from_calico_policy_kind("Unknown"), None);
+        let cluster_with_namespace = r#"apiVersion: projectcalico.org/v3
+kind: IPPool
+metadata:
+  name: demo
+  namespace: prod
+spec:
+  cidr: 10.0.0.0/16
+"#;
+        assert!(parse_manifest_create(EditableKind::IpPool, "", cluster_with_namespace).is_err());
+        let namespaced = r#"apiVersion: projectcalico.org/v3
+kind: NetworkPolicy
+metadata:
+  name: web
+  namespace: prod
+spec:
+  selector: all()
+"#;
+        assert!(parse_manifest_create(EditableKind::NetworkPolicy, "prod", namespaced).is_ok());
+        assert!(parse_manifest_create(EditableKind::NetworkPolicy, "dev", namespaced).is_err());
+    }
+
+    #[tokio::test]
+    async fn calico_cluster_edit_uses_projectcalico_v3_and_pins_version() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = kube::Client::try_from(kube::Config::new(url.parse().unwrap())).unwrap();
+        let kube = KubeClient::from_client(client);
+        let server = tokio::spawn(async move {
+            for step in 0..3 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(socket);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let method = if step == 0 { "GET" } else { "PATCH" };
+                assert!(
+                    line.starts_with(&format!(
+                        "{method} /apis/projectcalico.org/v3/ippools/default"
+                    )),
+                    "{line}"
+                );
+                assert_eq!(line.contains("dryRun=All"), step == 1);
+                if step != 0 {
+                    assert!(line.contains("fieldValidation=Strict"));
+                }
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(size) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = size.trim().parse().unwrap();
+                    }
+                }
+                if step != 0 {
+                    let mut body = vec![0; length];
+                    stream.read_exact(&mut body).await.unwrap();
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(&body).unwrap(),
+                        json!({
+                            "metadata": {"resourceVersion": "7"},
+                            "spec": {"blockSize": 27}
+                        })
+                    );
+                }
+                let block_size = if step == 0 { 26 } else { 27 };
+                let body = json!({
+                    "apiVersion": "projectcalico.org/v3",
+                    "kind": "IPPool",
+                    "metadata": {"name": "default", "resourceVersion": "7"},
+                    "spec": {
+                        "cidr": "10.244.0.0/16",
+                        "blockSize": block_size,
+                        "natOutgoing": true
+                    }
+                })
+                .to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                stream
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        let original = kube
+            .get_editable_manifest(EditableKind::IpPool, "", "default")
+            .await
+            .unwrap();
+        assert_eq!(original.version, "7");
+        let draft = original.yaml.replace("blockSize: 26", "blockSize: 27");
+        let review = kube
+            .preview_manifest_edit(EditableKind::IpPool, "", "default", &original, &draft)
+            .await
+            .unwrap();
+        assert!(review.diff.contains("+  blockSize: 27"));
+        let applied = kube.apply_manifest_edit(review).await.unwrap();
+        assert_eq!(applied.kind, EditableKind::IpPool);
+        assert_eq!(applied.namespace, "");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn calico_namespaced_create_and_delete_use_projectcalico_v3() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = kube::Client::try_from(kube::Config::new(url.parse().unwrap())).unwrap();
+        let kube = KubeClient::from_client(client);
+        let submitted = json!({
+            "apiVersion": "projectcalico.org/v3",
+            "kind": "NetworkPolicy",
+            "metadata": {"name": "demo", "namespace": "prod"},
+            "spec": {"selector": "all()"}
+        });
+        let submitted_for_server = submitted.clone();
+        let server = tokio::spawn(async move {
+            for step in 0..2 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(socket);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                assert!(
+                    line.starts_with(
+                        "POST /apis/projectcalico.org/v3/namespaces/prod/networkpolicies"
+                    ),
+                    "{line}"
+                );
+                assert_eq!(line.contains("dryRun=All"), step == 0);
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(size) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = size.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                stream.read_exact(&mut body).await.unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&body).unwrap(),
+                    submitted_for_server
+                );
+                let response_body = json!({
+                    "apiVersion": "projectcalico.org/v3",
+                    "kind": "NetworkPolicy",
+                    "metadata": {
+                        "name": "demo",
+                        "namespace": "prod",
+                        "resourceVersion": "4",
+                        "uid": "abc"
+                    },
+                    "spec": {"selector": "all()"}
+                })
+                .to_string();
+                let response = format!(
+                    "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{response_body}",
+                    response_body.len()
+                );
+                stream
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+            }
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            assert!(
+                line.starts_with(
+                    "DELETE /apis/projectcalico.org/v3/namespaces/prod/networkpolicies/demo"
+                ),
+                "{line}"
+            );
+            let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}";
+            stream
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+        });
+        let draft = r#"apiVersion: projectcalico.org/v3
+kind: NetworkPolicy
+metadata:
+  name: demo
+  namespace: prod
+spec:
+  selector: all()
+"#;
+        let preview = kube
+            .preview_manifest_create(EditableKind::NetworkPolicy, "prod", draft)
+            .await
+            .unwrap();
+        assert!(preview.creating);
+        assert_eq!(preview.name, "demo");
+        kube.apply_manifest_edit(preview).await.unwrap();
+        kube.delete_resource(EditableKind::NetworkPolicy, "prod", "demo")
+            .await
+            .unwrap();
         server.await.unwrap();
     }
 }

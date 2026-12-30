@@ -1,5 +1,5 @@
 use crate::{
-    kube_client::manifest::EditableKind,
+    kube_client::manifest::{EditableKind, resource_ref},
     ui::{
         components::{button, empty},
         state::{AppState, ManifestEditorState, UiEvent},
@@ -14,14 +14,22 @@ use rune::{
 pub(super) fn edit_button(kind: EditableKind, ns: &str, name: &str, t: &tok::Theme) -> El {
     let (ns, name) = (ns.to_owned(), name.to_owned());
     button("Edit manifest", t)
-        .key(format!("edit-{}:{ns}/{name}", kind.label()))
+        .key(format!(
+            "edit-{}:{}",
+            kind.label(),
+            resource_ref(kind, &ns, &name)
+        ))
         .on_press(move |st: &mut AppState| st.edit_manifest(kind, &ns, &name))
 }
 
 pub(super) fn delete_button(kind: EditableKind, ns: &str, name: &str, t: &tok::Theme) -> El {
     let (ns, name) = (ns.to_owned(), name.to_owned());
     button("Delete", t)
-        .key(format!("delete-{}:{ns}/{name}", kind.label()))
+        .key(format!(
+            "delete-{}:{}",
+            kind.label(),
+            resource_ref(kind, &ns, &name)
+        ))
         .on_press(move |st: &mut AppState| st.confirm_delete_resource(kind, &ns, &name))
 }
 
@@ -64,7 +72,11 @@ pub(super) fn view(editor: &ManifestEditorState, t: &tok::Theme) -> El {
             } else {
                 "Create manifest"
             },
-            format!("{} · namespace {}", editor.kind.label(), editor.namespace),
+            if editor.kind.is_namespaced() {
+                format!("{} · namespace {}", editor.kind.label(), editor.namespace)
+            } else {
+                format!("{} · cluster-scoped", editor.kind.label())
+            },
         )
     } else {
         (
@@ -74,10 +86,9 @@ pub(super) fn view(editor: &ManifestEditorState, t: &tok::Theme) -> El {
                 "Edit manifest"
             },
             format!(
-                "{} {}/{}",
+                "{} {}",
                 editor.kind.label(),
-                editor.namespace,
-                editor.name
+                resource_ref(editor.kind, &editor.namespace, &editor.name)
             ),
         )
     };

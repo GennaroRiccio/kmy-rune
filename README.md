@@ -18,7 +18,7 @@ A Kubernetes cluster management GUI built in Rust, with a native GPU-rendered UI
 - **Ingresses** — hosts, class, paths and backends, TLS, load-balancer address, with a rule-by-rule detail panel and dangling-backend detection
 - **Endpoints** — ready / not-ready addresses per Service (via EndpointSlices), the fastest answer to "the Service exists but nothing answers"
 - **Network Policies** — selectors, ingress/egress rules and ports in plain language, with the pods each policy actually covers
-- **Calico (read-only)** — operator Installation and component status, IP pools and IPAM blocks, BGP configurations/peers, and a policy explorer (namespaced, global and staged) with readable rules; shown only when Calico CRDs are detected
+- **Calico** — operator Installation and component status, IP pools and IPAM blocks, BGP configurations/peers, and a policy explorer (namespaced, global and staged) with readable rules; shown only when Calico CRDs are detected. Policies, IP pools, BGP configurations and BGP peers can be created, edited and deleted through `projectcalico.org/v3` using the shared YAML editor with server-side dry-run, `resourceVersion` pinning and diff confirmation; internal IPAM blocks and operator Installation remain read-only
 - **Gateways / HTTP Routes** — Gateway API resources, shown only when the CRDs are installed (v1 or v1beta1)
 - **Volumes** — PersistentVolumes and PersistentVolumeClaims
 - **Metrics** — node CPU and RAM (GiB), peaks, sample values on hover, 5/15/60-minute or full history, top 50 pods by CPU or RAM via metrics-server (optional). History holds up to 240 samples per node in memory.
@@ -95,7 +95,8 @@ interval.
 | `list` | `replicasets` (`apps`, to identify Pods owned by a Deployment) |
 | `get`, `list` | `ingresses`, `networkpolicies` (`networking.k8s.io`), `endpointslices` (`discovery.k8s.io`), `ingressclasses` (optional) |
 | `get`, `list` | `gateways`, `httproutes` (`gateway.networking.k8s.io`, optional — the tabs stay hidden without them) |
-| `get`, `list` | `ippools`, `ipamblocks`, `blockaffinities`, `networkpolicies`, `globalnetworkpolicies`, `stagednetworkpolicies`, `stagedglobalnetworkpolicies`, `stagedkubernetesnetworkpolicies`, `bgpconfigurations`, `bgppeers` (`crd.projectcalico.org`) and `installations` (`operator.tigera.io`) — optional; the Calico tab stays hidden without them |
+| `get`, `list` | `ippools`, `ipamblocks`, `blockaffinities`, `networkpolicies`, `globalnetworkpolicies`, `stagednetworkpolicies`, `stagedglobalnetworkpolicies`, `stagedkubernetesnetworkpolicies`, `bgpconfigurations`, `bgppeers` (`crd.projectcalico.org`) and `installations` (`operator.tigera.io`) — optional read-only overview; the Calico tab stays hidden without them |
+| `get`, `list`, `create`, `update`, `patch`, `delete` | `networkpolicies`, `globalnetworkpolicies`, `stagednetworkpolicies`, `stagedglobalnetworkpolicies`, `stagedkubernetesnetworkpolicies`, `ippools`, `bgpconfigurations`, `bgppeers` (`projectcalico.org/v3`) — Calico editor, dry-run validation and mutations; never writes to `crd.projectcalico.org` |
 | `watch` | `pods`, `nodes`, `namespaces`, `deployments`, `services`, `persistentvolumes`, `persistentvolumeclaims`, `events`, `ingresses`, `networkpolicies`, `endpointslices`, `configmaps`, `secrets`, `statefulsets`, `daemonsets`, `jobs`, `cronjobs` (optional; falls back to listing) |
 | `create` | `namespaces`, `configmaps`, `secrets`, `statefulsets`, `daemonsets`, `jobs`, `cronjobs` |
 | `delete` | `pods`, `namespaces`, `deployments`, `configmaps`, `secrets`, `statefulsets`, `daemonsets`, `jobs`, `cronjobs` |
@@ -192,7 +193,7 @@ cargo clippy      # lint
 cargo fmt         # format
 ```
 
-The tests cover manifest validation, create/edit/delete flows and versioned patches against a mock API, multi-document Deployment Apply YAML preview/apply, loading from local files and the file picker, Calico dynamic parsing/filtering/policy selection and missing-CRD detection, watch updates, CPU/memory parsing, the metrics ring buffer, filtering
+The tests cover manifest validation, create/edit/delete flows and versioned patches against a mock API, multi-document Deployment Apply YAML preview/apply, loading from local files and the file picker, Calico dynamic parsing/filtering/policy selection, missing-CRD detection and `projectcalico.org/v3` dry-run/create/delete flows, watch updates, CPU/memory parsing, the metrics ring buffer, filtering
 and namespace selection, dialogs, toasts, theme/namespace persistence, the
 app log buffer, the `Ctrl+K` palette, Node/Service/Namespace inspectors,
 Logs search/pause/copy/export, the Overview workload distribution helpers, port validation and the terminal/port-forward session relays — none of them need a cluster. Integration checks (list, scale,
@@ -214,7 +215,7 @@ while a refresh runs, a pod name flies from its row into the Logs header, and
 confirmation dialogs scale up with a small bounce. Everything follows the OS
 reduce-motion setting.
 
-Known gaps: the email notification channel is not implemented (Slack, webhook and desktop are); Pods and Services remain edit-only via their manifest tabs (no create/delete); Deployment Apply YAML accepts only namespaced resources; the Calico tab is read-only (no policy, IP pool or BGP edits) and displays unset encapsulation fields as `unset` rather than guessing a default; Secret values are not shown in the inventory but are visible in the manifest editor.
+Known gaps: the email notification channel is not implemented (Slack, webhook and desktop are); Pods and Services remain edit-only via their manifest tabs (no create/delete); Deployment Apply YAML accepts only namespaced resources; Calico edits target `projectcalico.org/v3` only (internal `crd.projectcalico.org` resources are never written directly), internal IPAM blocks and the operator Installation remain read-only, and unset encapsulation fields display as `unset` rather than guessing a default; Secret values are not shown in the inventory but are visible in the manifest editor.
 
 ## License
 

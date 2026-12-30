@@ -1,4 +1,5 @@
-//! Read-only Calico overview: installation, IP pools/IPAM, policies and BGP.
+//! Calico overview with safe dry-run edits for policies, IP pools and BGP.
+//! IPAM blocks and operator-managed installation details stay read-only.
 
 use rune::tok::{self, type_};
 use rune::{El, col, el, row, text};
@@ -6,11 +7,13 @@ use rune::{El, col, el, row, text};
 use crate::kube_client::calico::{
     CalicoBgpConfig, CalicoBgpPeer, CalicoIpPool, CalicoIpamBlock, CalicoPolicy,
 };
+use crate::kube_client::manifest::EditableKind;
 use crate::ui::components::{
     age, button, card, cell, cell_muted, detail_panel, pill, section_title, table_header,
 };
 use crate::ui::state::AppState;
 use crate::ui::theme;
+use crate::ui::views::manifest::{create_button, delete_button, edit_button};
 
 pub fn view(s: &AppState, t: &tok::Theme) -> El {
     let Some(snapshot) = &s.calico else {
@@ -35,7 +38,7 @@ pub fn view(s: &AppState, t: &tok::Theme) -> El {
                         .color(t.text)
                         .padding(tok::space::S2),
                 )
-                .child(pill("read-only", theme::info()))
+                .child(pill("safe edits · dry-run", theme::info()))
                 .child(el().grow(1.0))
                 .child(
                     text(format!(
@@ -174,8 +177,15 @@ fn fact(label: &str, value: String, t: &tok::Theme) -> El {
         .child(text(value).font(type_::BODY).color(t.text))
 }
 
-fn section_heading(title: &str, shown: usize, total: usize, hint: &str, t: &tok::Theme) -> El {
-    row()
+fn section_heading(
+    title: &str,
+    shown: usize,
+    total: usize,
+    hint: &str,
+    action: Option<El>,
+    t: &tok::Theme,
+) -> El {
+    let mut heading = row()
         .w_full()
         .items_center()
         .gap(tok::space::S3)
@@ -195,7 +205,20 @@ fn section_heading(title: &str, shown: usize, total: usize, hint: &str, t: &tok:
             text(hint.to_string())
                 .font(type_::LABEL)
                 .color(t.text_secondary),
-        )
+        );
+    if let Some(action) = action {
+        heading = heading.child(action);
+    }
+    heading
+}
+
+fn row_actions(kind: EditableKind, namespace: &str, name: &str, t: &tok::Theme) -> El {
+    row()
+        .w(200.0)
+        .items_center()
+        .gap(tok::space::S2)
+        .child(edit_button(kind, namespace, name, t))
+        .child(delete_button(kind, namespace, name, t))
 }
 
 fn pools_section(s: &AppState, t: &tok::Theme) -> El {
@@ -213,6 +236,7 @@ fn pools_section(s: &AppState, t: &tok::Theme) -> El {
             rows.len(),
             total,
             "Encapsulation is shown as configured; unset is not inferred",
+            Some(create_button(EditableKind::IpPool, "", t)),
             t,
         ))
         .child(table_header(
@@ -226,6 +250,7 @@ fn pools_section(s: &AppState, t: &tok::Theme) -> El {
                 ("Node selector", 110.0),
                 ("Encapsulation", 120.0),
                 ("Age", 55.0),
+                ("Actions", 200.0),
             ],
             t,
         ))
@@ -300,6 +325,7 @@ fn pool_row(pool: &CalicoIpPool, t: &tok::Theme) -> El {
             t,
         ))
         .child(cell_muted(age(pool.age_secs), 55.0, t))
+        .child(row_actions(EditableKind::IpPool, "", &pool.name, t))
 }
 
 fn ipam_section(s: &AppState, t: &tok::Theme) -> El {
@@ -312,7 +338,14 @@ fn ipam_section(s: &AppState, t: &tok::Theme) -> El {
     col()
         .w_full()
         .gap(tok::space::S1)
-        .child(section_heading("IPAM blocks", rows.len(), total, "", t))
+        .child(section_heading(
+            "IPAM blocks",
+            rows.len(),
+            total,
+            "",
+            None,
+            t,
+        ))
         .child(table_header(
             &[
                 ("CIDR", 180.0),
@@ -380,6 +413,17 @@ fn policies_section(s: &AppState, t: &tok::Theme) -> El {
             rows.len(),
             total,
             "Click a policy to inspect its rules",
+            Some(
+                row()
+                    .gap(tok::space::S2)
+                    .items_center()
+                    .child(create_button(
+                        EditableKind::NetworkPolicy,
+                        s.selected_namespace.as_deref().unwrap_or("default"),
+                        t,
+                    ))
+                    .child(create_button(EditableKind::GlobalNetworkPolicy, "", t)),
+            ),
             t,
         ))
         .child(table_header(
@@ -457,6 +501,22 @@ fn policy_detail(policy: &CalicoPolicy, t: &tok::Theme) -> El {
         Some(namespace) => format!("{} · {namespace}/{}", policy.kind, policy.name),
         None => format!("{} · {}", policy.kind, policy.name),
     };
+    let mut header = row()
+        .w_full()
+        .items_center()
+        .gap(tok::space::S3)
+        .child(text(title).font(type_::BODY).color(t.text))
+        .child(pill(&policy.tier, theme::info()))
+        .child(el().grow(1.0));
+    if let Some(kind) = EditableKind::from_calico_policy_kind(&policy.kind) {
+        let namespace = policy.namespace.as_deref().unwrap_or("");
+        header = header
+            .child(edit_button(kind, namespace, &policy.name, t))
+            .child(delete_button(kind, namespace, &policy.name, t));
+    }
+    header = header.child(button("Close", t).on_press(|st: &mut AppState| {
+        st.selected_calico_policy = None;
+    }));
     let mut detail = col()
         .w_full()
         .gap(tok::space::S2)
@@ -464,18 +524,7 @@ fn policy_detail(policy: &CalicoPolicy, t: &tok::Theme) -> El {
         .radius(tok::radius::SM)
         .fill(t.card)
         .border(1.0, t.card_border)
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(tok::space::S3)
-                .child(text(title).font(type_::BODY).color(t.text))
-                .child(pill(&policy.tier, theme::info()))
-                .child(el().grow(1.0))
-                .child(button("Close", t).on_press(|st: &mut AppState| {
-                    st.selected_calico_policy = None;
-                })),
-        )
+        .child(header)
         .child(
             text(format!(
                 "Selector: {}",
@@ -581,6 +630,7 @@ fn bgp_section(s: &AppState, t: &tok::Theme) -> El {
             configs.len(),
             total_configs,
             "Read directly from BGPConfiguration objects",
+            Some(create_button(EditableKind::BgpConfiguration, "", t)),
             t,
         ))
         .child(table_header(
@@ -590,6 +640,7 @@ fn bgp_section(s: &AppState, t: &tok::Theme) -> El {
                 ("Node-to-node mesh", 140.0),
                 ("Log level", 110.0),
                 ("Age", 60.0),
+                ("Actions", 200.0),
             ],
             t,
         ))
@@ -614,7 +665,8 @@ fn bgp_section(s: &AppState, t: &tok::Theme) -> El {
                         .font(type_::LABEL)
                         .color(t.text_secondary),
                 )
-                .child(el().grow(1.0)),
+                .child(el().grow(1.0))
+                .child(create_button(EditableKind::BgpPeer, "", t)),
         )
         .child(table_header(
             &[
@@ -626,6 +678,7 @@ fn bgp_section(s: &AppState, t: &tok::Theme) -> El {
                 ("Node selector", 150.0),
                 ("Peer selector", 150.0),
                 ("Age", 55.0),
+                ("Actions", 200.0),
             ],
             t,
         ))
@@ -667,6 +720,12 @@ fn bgp_config_row(config: &CalicoBgpConfig, t: &tok::Theme) -> El {
             t,
         ))
         .child(cell_muted(age(config.age_secs), 60.0, t))
+        .child(row_actions(
+            EditableKind::BgpConfiguration,
+            "",
+            &config.name,
+            t,
+        ))
 }
 
 fn bgp_peer_row(peer: &CalicoBgpPeer, t: &tok::Theme) -> El {
@@ -713,6 +772,7 @@ fn bgp_peer_row(peer: &CalicoBgpPeer, t: &tok::Theme) -> El {
             t,
         ))
         .child(cell_muted(age(peer.age_secs), 55.0, t))
+        .child(row_actions(EditableKind::BgpPeer, "", &peer.name, t))
 }
 
 fn stacked(rows: Vec<El>) -> El {
