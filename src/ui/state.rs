@@ -21,7 +21,7 @@ use crate::{
         KubeClient,
         calico::{
             CalicoBgpConfig, CalicoBgpPeer, CalicoInstallation, CalicoIpPool, CalicoIpamBlock,
-            CalicoPolicy, CalicoSnapshot,
+            CalicoPolicy, CalicoResourceSummary, CalicoSnapshot,
         },
         deployments::{DeploymentDetail, DeploymentSummary},
         events::{EventSummary, EventType},
@@ -1189,6 +1189,9 @@ impl AppState {
     }
 
     pub(crate) fn edit_manifest(&mut self, kind: EditableKind, namespace: &str, name: &str) {
+        if !self.calico_write_allowed(kind) {
+            return;
+        }
         self.manifest_request += 1;
         let request = self.manifest_request;
         self.manifest_editor = Some(ManifestEditorState::new(kind, namespace, name, request));
@@ -1202,6 +1205,9 @@ impl AppState {
 
     /// Open an empty template editor for a new supported resource.
     pub(crate) fn create_manifest(&mut self, kind: EditableKind, namespace: &str) {
+        if !self.calico_write_allowed(kind) {
+            return;
+        }
         if !kind.supports_create() {
             self.push_toast(false, format!("Creating {} is not supported", kind.label()));
             return;
@@ -1218,6 +1224,9 @@ impl AppState {
         namespace: &str,
         name: &str,
     ) {
+        if !self.calico_write_allowed(kind) {
+            return;
+        }
         if !kind.supports_delete() {
             self.push_toast(false, format!("Deleting {} is not supported", kind.label()));
             return;
@@ -1974,6 +1983,54 @@ impl AppState {
                         .state
                         .as_ref()
                         .is_some_and(|state| state.to_lowercase().contains(&q))
+            })
+    }
+
+    /// Whether Calico writes through projectcalico.org/v3 are available.
+    pub fn calico_editing_available(&self) -> bool {
+        self.calico
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.v3.is_available())
+    }
+
+    fn calico_write_allowed(&mut self, kind: EditableKind) -> bool {
+        if !kind.is_calico() || self.calico_editing_available() {
+            return true;
+        }
+        let message = self
+            .calico
+            .as_ref()
+            .and_then(|snapshot| snapshot.v3.notice())
+            .unwrap_or_else(|| "Calico editing is disabled".into());
+        self.push_toast(false, message);
+        false
+    }
+
+    /// Filter the remaining Calico resources by namespace and search query.
+    pub fn filtered_calico_resources(&self) -> impl Iterator<Item = &CalicoResourceSummary> {
+        let ns = self.selected_namespace.as_deref();
+        let q = self.search_query.to_lowercase();
+        self.calico
+            .iter()
+            .flat_map(|snapshot| snapshot.resources.iter())
+            .filter(move |resource| {
+                let ns_match = ns.is_none_or(|n| {
+                    resource.namespace.as_deref() == Some(n) || resource.namespace.is_none()
+                });
+                let q_match = q.is_empty()
+                    || resource.kind.to_lowercase().contains(&q)
+                    || resource.name.to_lowercase().contains(&q)
+                    || resource
+                        .namespace
+                        .as_deref()
+                        .unwrap_or("cluster")
+                        .to_lowercase()
+                        .contains(&q)
+                    || resource
+                        .detail
+                        .as_deref()
+                        .is_some_and(|detail| detail.to_lowercase().contains(&q));
+                ns_match && q_match
             })
     }
 
@@ -3814,6 +3871,14 @@ mod tests {
                 peer_selector: None,
                 age_secs: 120,
             }],
+            resources: vec![CalicoResourceSummary {
+                kind: "Tier".into(),
+                name: "security".into(),
+                namespace: None,
+                detail: Some("order=500".into()),
+                age_secs: 120,
+            }],
+            v3: crate::kube_client::calico::CalicoV3Status::Available,
         }
     }
 
@@ -4014,6 +4079,69 @@ mod tests {
             ConfirmAction::DeleteResource { kind: EditableKind::GlobalNetworkPolicy, namespace, name }
                 if namespace.is_empty() && name == "allow-web"
         ));
+        rt.update(|st, _| st.confirm_dialog = None);
+        rt.frame(0.0);
+
+        assert!(rt.find("calico-resource-Tier:cluster/security").is_some());
+        let (x, y) = rt.find("edit-Tier:security").expect("edit Tier action");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        let editor = rt.state.manifest_editor.as_ref().expect("Tier editor");
+        assert_eq!(editor.kind, EditableKind::Tier);
+        assert_eq!(editor.namespace, "");
+    }
+
+    #[test]
+    fn calico_view_disables_edits_when_projectcalico_v3_is_unavailable() {
+        let mut state = test_state();
+        let mut snapshot = calico_snapshot();
+        snapshot.v3 = crate::kube_client::calico::CalicoV3Status::Unavailable;
+        state.apply(Update::Calico(Some(snapshot)));
+        state.active_tab = NavTab::Calico;
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::ui::views::root_view,
+            (1400.0, 1600.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.3);
+
+        let texts: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter_map(|element| element.text)
+            .collect();
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("404") && text.contains("read-only")),
+            "{texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "read-only · v3 unavailable")
+        );
+        for key in [
+            "create-IPPool",
+            "create-NetworkPolicy",
+            "edit-GlobalNetworkPolicy:allow-web",
+            "edit-Tier:security",
+        ] {
+            assert!(rt.find(key).is_none(), "{key} should be hidden");
+        }
+
+        rt.update(|st, _| {
+            st.create_manifest(EditableKind::IpPool, "");
+            assert!(st.manifest_editor.is_none());
+            assert!(st.toasts.iter().any(|toast| toast.title.contains("404")));
+            st.edit_manifest(EditableKind::GlobalNetworkPolicy, "", "allow-web");
+            assert!(st.manifest_editor.is_none());
+            st.confirm_delete_resource(EditableKind::Tier, "", "security");
+            assert!(st.confirm_dialog.is_none());
+        });
     }
 
     fn cmap(name: &str, ns: &str, keys: &[&str]) -> ConfigMapSummary {

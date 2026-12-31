@@ -1,11 +1,13 @@
-//! Calico overview with safe dry-run edits for policies, IP pools and BGP.
-//! IPAM blocks and operator-managed installation details stay read-only.
+//! Calico overview with safe dry-run edits through projectcalico.org/v3.
+//! Internal IPAM blocks and operator-managed installation details stay read-only;
+//! when v3 is unavailable the overview remains readable and edits are disabled.
 
 use rune::tok::{self, type_};
 use rune::{El, col, el, row, text};
 
 use crate::kube_client::calico::{
     CalicoBgpConfig, CalicoBgpPeer, CalicoIpPool, CalicoIpamBlock, CalicoPolicy,
+    CalicoResourceSummary,
 };
 use crate::kube_client::manifest::EditableKind;
 use crate::ui::components::{
@@ -19,6 +21,7 @@ pub fn view(s: &AppState, t: &tok::Theme) -> El {
     let Some(snapshot) = &s.calico else {
         return col();
     };
+    let editable = snapshot.v3.is_available();
 
     let mut page = col()
         .w_full()
@@ -38,30 +41,53 @@ pub fn view(s: &AppState, t: &tok::Theme) -> El {
                         .color(t.text)
                         .padding(tok::space::S2),
                 )
-                .child(pill("safe edits · dry-run", theme::info()))
+                .child(pill(
+                    if editable {
+                        "safe edits · dry-run"
+                    } else {
+                        "read-only · v3 unavailable"
+                    },
+                    theme::info(),
+                ))
                 .child(el().grow(1.0))
                 .child(
                     text(format!(
-                        "{} pools · {} blocks · {} policies · {} BGP peers",
+                        "{} pools · {} blocks · {} policies · {} BGP peers · {} other resources",
                         snapshot.pools.len(),
                         snapshot.ipam_blocks.len(),
                         snapshot.policies.len(),
-                        snapshot.bgp_peers.len()
+                        snapshot.bgp_peers.len(),
+                        snapshot.resources.len()
                     ))
                     .font(type_::LABEL)
                     .color(t.text_secondary),
                 ),
-        )
+        );
+    if let Some(notice) = snapshot.v3.notice() {
+        page = page.child(v3_notice(&notice, t));
+    }
+    page = page
         .child(status_card(s, t))
-        .child(pools_section(s, t))
+        .child(pools_section(s, t, editable))
         .child(ipam_section(s, t))
-        .child(policies_section(s, t))
-        .child(bgp_section(s, t));
+        .child(policies_section(s, t, editable))
+        .child(bgp_section(s, t, editable))
+        .child(resources_section(s, t, editable));
 
     if let Some(policy) = s.selected_calico_policy_summary() {
-        page = page.child(detail_panel(policy_detail(policy, t)));
+        page = page.child(detail_panel(policy_detail(policy, editable, t)));
     }
     page
+}
+
+fn v3_notice(message: &str, t: &tok::Theme) -> El {
+    card(t).w_full().child(
+        text(message.to_string())
+            .font(type_::BODY)
+            .color(theme::warn())
+            .w_full()
+            .wrap(),
+    )
 }
 
 fn status_card(s: &AppState, t: &tok::Theme) -> El {
@@ -221,12 +247,26 @@ fn row_actions(kind: EditableKind, namespace: &str, name: &str, t: &tok::Theme) 
         .child(delete_button(kind, namespace, name, t))
 }
 
-fn pools_section(s: &AppState, t: &tok::Theme) -> El {
+fn pools_section(s: &AppState, t: &tok::Theme, editable: bool) -> El {
     let rows: Vec<El> = s
         .filtered_calico_pools()
-        .map(|pool| pool_row(pool, t))
+        .map(|pool| pool_row(pool, editable, t))
         .collect();
     let total = s.calico.as_ref().map(|c| c.pools.len()).unwrap_or(0);
+    let mut headers = vec![
+        ("Name", 180.0),
+        ("CIDR", 130.0),
+        ("Block", 55.0),
+        ("NAT", 55.0),
+        ("Assignment", 100.0),
+        ("Allowed uses", 150.0),
+        ("Node selector", 110.0),
+        ("Encapsulation", 120.0),
+        ("Age", 55.0),
+    ];
+    if editable {
+        headers.push(("Actions", 200.0));
+    }
 
     col()
         .w_full()
@@ -236,24 +276,10 @@ fn pools_section(s: &AppState, t: &tok::Theme) -> El {
             rows.len(),
             total,
             "Encapsulation is shown as configured; unset is not inferred",
-            Some(create_button(EditableKind::IpPool, "", t)),
+            editable.then(|| create_button(EditableKind::IpPool, "", t)),
             t,
         ))
-        .child(table_header(
-            &[
-                ("Name", 180.0),
-                ("CIDR", 130.0),
-                ("Block", 55.0),
-                ("NAT", 55.0),
-                ("Assignment", 100.0),
-                ("Allowed uses", 150.0),
-                ("Node selector", 110.0),
-                ("Encapsulation", 120.0),
-                ("Age", 55.0),
-                ("Actions", 200.0),
-            ],
-            t,
-        ))
+        .child(table_header(&headers, t))
         .child(if rows.is_empty() {
             empty_line("No Calico IP pools match the current filter.", t)
         } else {
@@ -261,13 +287,13 @@ fn pools_section(s: &AppState, t: &tok::Theme) -> El {
         })
 }
 
-fn pool_row(pool: &CalicoIpPool, t: &tok::Theme) -> El {
+fn pool_row(pool: &CalicoIpPool, editable: bool, t: &tok::Theme) -> El {
     let name = if pool.disabled {
         format!("{} · disabled", pool.name)
     } else {
         pool.name.clone()
     };
-    row()
+    let mut row = row()
         .w_full()
         .gap(tok::space::S3)
         .px(tok::space::S3)
@@ -324,8 +350,11 @@ fn pool_row(pool: &CalicoIpPool, t: &tok::Theme) -> El {
             120.0,
             t,
         ))
-        .child(cell_muted(age(pool.age_secs), 55.0, t))
-        .child(row_actions(EditableKind::IpPool, "", &pool.name, t))
+        .child(cell_muted(age(pool.age_secs), 55.0, t));
+    if editable {
+        row = row.child(row_actions(EditableKind::IpPool, "", &pool.name, t));
+    }
+    row
 }
 
 fn ipam_section(s: &AppState, t: &tok::Theme) -> El {
@@ -398,7 +427,7 @@ fn ipam_row(block: &CalicoIpamBlock, t: &tok::Theme) -> El {
         .child(cell_muted(age(block.age_secs), 60.0, t))
 }
 
-fn policies_section(s: &AppState, t: &tok::Theme) -> El {
+fn policies_section(s: &AppState, t: &tok::Theme, editable: bool) -> El {
     let rows: Vec<El> = s
         .filtered_calico_policies()
         .map(|policy| policy_row(policy, s, t))
@@ -413,7 +442,7 @@ fn policies_section(s: &AppState, t: &tok::Theme) -> El {
             rows.len(),
             total,
             "Click a policy to inspect its rules",
-            Some(
+            editable.then(|| {
                 row()
                     .gap(tok::space::S2)
                     .items_center()
@@ -422,8 +451,8 @@ fn policies_section(s: &AppState, t: &tok::Theme) -> El {
                         s.selected_namespace.as_deref().unwrap_or("default"),
                         t,
                     ))
-                    .child(create_button(EditableKind::GlobalNetworkPolicy, "", t)),
-            ),
+                    .child(create_button(EditableKind::GlobalNetworkPolicy, "", t))
+            }),
             t,
         ))
         .child(table_header(
@@ -496,7 +525,7 @@ fn policy_row(policy: &CalicoPolicy, s: &AppState, t: &tok::Theme) -> El {
         .child(cell_muted(age(policy.age_secs), 55.0, t))
 }
 
-fn policy_detail(policy: &CalicoPolicy, t: &tok::Theme) -> El {
+fn policy_detail(policy: &CalicoPolicy, editable: bool, t: &tok::Theme) -> El {
     let title = match &policy.namespace {
         Some(namespace) => format!("{} · {namespace}/{}", policy.kind, policy.name),
         None => format!("{} · {}", policy.kind, policy.name),
@@ -508,7 +537,7 @@ fn policy_detail(policy: &CalicoPolicy, t: &tok::Theme) -> El {
         .child(text(title).font(type_::BODY).color(t.text))
         .child(pill(&policy.tier, theme::info()))
         .child(el().grow(1.0));
-    if let Some(kind) = EditableKind::from_calico_policy_kind(&policy.kind) {
+    if editable && let Some(kind) = EditableKind::from_calico_policy_kind(&policy.kind) {
         let namespace = policy.namespace.as_deref().unwrap_or("");
         header = header
             .child(edit_button(kind, namespace, &policy.name, t))
@@ -610,17 +639,60 @@ fn rule_block(label: &str, covered: bool, rules: &[String], t: &tok::Theme) -> E
     block
 }
 
-fn bgp_section(s: &AppState, t: &tok::Theme) -> El {
+fn bgp_section(s: &AppState, t: &tok::Theme, editable: bool) -> El {
     let configs: Vec<El> = s
         .filtered_calico_bgp_configs()
-        .map(|config| bgp_config_row(config, t))
+        .map(|config| bgp_config_row(config, editable, t))
         .collect();
     let peers: Vec<El> = s
         .filtered_calico_bgp_peers()
-        .map(|peer| bgp_peer_row(peer, t))
+        .map(|peer| bgp_peer_row(peer, editable, t))
         .collect();
     let total_configs = s.calico.as_ref().map(|c| c.bgp_configs.len()).unwrap_or(0);
     let total_peers = s.calico.as_ref().map(|c| c.bgp_peers.len()).unwrap_or(0);
+
+    let mut config_headers = vec![
+        ("Name", 180.0),
+        ("AS number", 100.0),
+        ("Node-to-node mesh", 140.0),
+        ("Log level", 110.0),
+        ("Age", 60.0),
+    ];
+    if editable {
+        config_headers.push(("Actions", 200.0));
+    }
+    let mut peer_headers = vec![
+        ("Name", 160.0),
+        ("Node", 120.0),
+        ("Peer IP", 130.0),
+        ("ASN", 70.0),
+        ("Source", 130.0),
+        ("Node selector", 150.0),
+        ("Peer selector", 150.0),
+        ("Age", 55.0),
+    ];
+    if editable {
+        peer_headers.push(("Actions", 200.0));
+    }
+    let mut peers_heading = row()
+        .w_full()
+        .items_center()
+        .gap(tok::space::S3)
+        .child(
+            text("BGP peers")
+                .font(type_::SECTION)
+                .color(t.text)
+                .padding(tok::space::S2),
+        )
+        .child(
+            text(format!("{} of {}", peers.len(), total_peers))
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        )
+        .child(el().grow(1.0));
+    if editable {
+        peers_heading = peers_heading.child(create_button(EditableKind::BgpPeer, "", t));
+    }
 
     col()
         .w_full()
@@ -630,58 +702,17 @@ fn bgp_section(s: &AppState, t: &tok::Theme) -> El {
             configs.len(),
             total_configs,
             "Read directly from BGPConfiguration objects",
-            Some(create_button(EditableKind::BgpConfiguration, "", t)),
+            editable.then(|| create_button(EditableKind::BgpConfiguration, "", t)),
             t,
         ))
-        .child(table_header(
-            &[
-                ("Name", 180.0),
-                ("AS number", 100.0),
-                ("Node-to-node mesh", 140.0),
-                ("Log level", 110.0),
-                ("Age", 60.0),
-                ("Actions", 200.0),
-            ],
-            t,
-        ))
+        .child(table_header(&config_headers, t))
         .child(if configs.is_empty() {
             empty_line("No Calico BGP configurations found.", t)
         } else {
             stacked(configs)
         })
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(tok::space::S3)
-                .child(
-                    text("BGP peers")
-                        .font(type_::SECTION)
-                        .color(t.text)
-                        .padding(tok::space::S2),
-                )
-                .child(
-                    text(format!("{} of {}", peers.len(), total_peers))
-                        .font(type_::LABEL)
-                        .color(t.text_secondary),
-                )
-                .child(el().grow(1.0))
-                .child(create_button(EditableKind::BgpPeer, "", t)),
-        )
-        .child(table_header(
-            &[
-                ("Name", 160.0),
-                ("Node", 120.0),
-                ("Peer IP", 130.0),
-                ("ASN", 70.0),
-                ("Source", 130.0),
-                ("Node selector", 150.0),
-                ("Peer selector", 150.0),
-                ("Age", 55.0),
-                ("Actions", 200.0),
-            ],
-            t,
-        ))
+        .child(peers_heading)
+        .child(table_header(&peer_headers, t))
         .child(if peers.is_empty() {
             empty_line("No Calico BGP peers found.", t)
         } else {
@@ -689,8 +720,105 @@ fn bgp_section(s: &AppState, t: &tok::Theme) -> El {
         })
 }
 
-fn bgp_config_row(config: &CalicoBgpConfig, t: &tok::Theme) -> El {
-    row()
+fn resources_section(s: &AppState, t: &tok::Theme, editable: bool) -> El {
+    let rows: Vec<El> = s
+        .filtered_calico_resources()
+        .map(|resource| resource_row(resource, editable, t))
+        .collect();
+    let total = s.calico.as_ref().map(|c| c.resources.len()).unwrap_or(0);
+    let mut headers = vec![
+        ("Kind", 210.0),
+        ("Namespace", 100.0),
+        ("Name", 170.0),
+        ("Details", 300.0),
+        ("Age", 55.0),
+    ];
+    if editable {
+        headers.push(("Actions", 200.0));
+    }
+    let action = editable.then(|| {
+        col()
+            .gap(tok::space::S2)
+            .child(
+                row()
+                    .gap(tok::space::S2)
+                    .items_center()
+                    .child(create_button(EditableKind::HostEndpoint, "", t))
+                    .child(create_button(
+                        EditableKind::NetworkSet,
+                        s.selected_namespace.as_deref().unwrap_or("default"),
+                        t,
+                    ))
+                    .child(create_button(EditableKind::GlobalNetworkSet, "", t))
+                    .child(create_button(EditableKind::FelixConfiguration, "", t)),
+            )
+            .child(
+                row()
+                    .gap(tok::space::S2)
+                    .items_center()
+                    .child(create_button(
+                        EditableKind::KubeControllersConfiguration,
+                        "",
+                        t,
+                    ))
+                    .child(create_button(EditableKind::IpamConfig, "", t))
+                    .child(create_button(EditableKind::IpReservation, "", t))
+                    .child(create_button(EditableKind::Tier, "", t)),
+            )
+    });
+    col()
+        .w_full()
+        .gap(tok::space::S1)
+        .child(section_heading(
+            "Other Calico resources",
+            rows.len(),
+            total,
+            "Host endpoints, network sets, Felix, controllers, IPAM configs and tiers",
+            action,
+            t,
+        ))
+        .child(table_header(&headers, t))
+        .child(if rows.is_empty() {
+            empty_line("No other Calico resources found.", t)
+        } else {
+            stacked(rows)
+        })
+}
+
+fn resource_row(resource: &CalicoResourceSummary, editable: bool, t: &tok::Theme) -> El {
+    let scope = resource.namespace.as_deref().unwrap_or("cluster");
+    let mut row = row()
+        .w_full()
+        .gap(tok::space::S3)
+        .px(tok::space::S3)
+        .py(6.0)
+        .items_center()
+        .key(format!(
+            "calico-resource-{}:{}/{}",
+            resource.kind, scope, resource.name
+        ))
+        .child(cell(&resource.kind, 210.0, t))
+        .child(cell_muted(scope, 100.0, t))
+        .child(cell(&resource.name, 170.0, t))
+        .child(cell_muted(
+            resource.detail.clone().unwrap_or_else(|| "unset".into()),
+            300.0,
+            t,
+        ))
+        .child(cell_muted(age(resource.age_secs), 55.0, t));
+    if editable && let Some(kind) = EditableKind::from_calico_kind(&resource.kind) {
+        row = row.child(row_actions(
+            kind,
+            resource.namespace.as_deref().unwrap_or(""),
+            &resource.name,
+            t,
+        ));
+    }
+    row
+}
+
+fn bgp_config_row(config: &CalicoBgpConfig, editable: bool, t: &tok::Theme) -> El {
+    let mut row = row()
         .w_full()
         .gap(tok::space::S3)
         .px(tok::space::S3)
@@ -719,17 +847,20 @@ fn bgp_config_row(config: &CalicoBgpConfig, t: &tok::Theme) -> El {
             110.0,
             t,
         ))
-        .child(cell_muted(age(config.age_secs), 60.0, t))
-        .child(row_actions(
+        .child(cell_muted(age(config.age_secs), 60.0, t));
+    if editable {
+        row = row.child(row_actions(
             EditableKind::BgpConfiguration,
             "",
             &config.name,
             t,
-        ))
+        ));
+    }
+    row
 }
 
-fn bgp_peer_row(peer: &CalicoBgpPeer, t: &tok::Theme) -> El {
-    row()
+fn bgp_peer_row(peer: &CalicoBgpPeer, editable: bool, t: &tok::Theme) -> El {
+    let mut row = row()
         .w_full()
         .gap(tok::space::S3)
         .px(tok::space::S3)
@@ -771,8 +902,11 @@ fn bgp_peer_row(peer: &CalicoBgpPeer, t: &tok::Theme) -> El {
             150.0,
             t,
         ))
-        .child(cell_muted(age(peer.age_secs), 55.0, t))
-        .child(row_actions(EditableKind::BgpPeer, "", &peer.name, t))
+        .child(cell_muted(age(peer.age_secs), 55.0, t));
+    if editable {
+        row = row.child(row_actions(EditableKind::BgpPeer, "", &peer.name, t));
+    }
+    row
 }
 
 fn stacked(rows: Vec<El>) -> El {

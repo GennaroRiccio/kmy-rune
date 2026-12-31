@@ -34,6 +34,14 @@ pub enum EditableKind {
     IpPool,
     BgpConfiguration,
     BgpPeer,
+    HostEndpoint,
+    NetworkSet,
+    GlobalNetworkSet,
+    FelixConfiguration,
+    KubeControllersConfiguration,
+    IpamConfig,
+    IpReservation,
+    Tier,
 }
 
 impl EditableKind {
@@ -56,6 +64,14 @@ impl EditableKind {
             Self::IpPool => "IPPool",
             Self::BgpConfiguration => "BGPConfiguration",
             Self::BgpPeer => "BGPPeer",
+            Self::HostEndpoint => "HostEndpoint",
+            Self::NetworkSet => "NetworkSet",
+            Self::GlobalNetworkSet => "GlobalNetworkSet",
+            Self::FelixConfiguration => "FelixConfiguration",
+            Self::KubeControllersConfiguration => "KubeControllersConfiguration",
+            Self::IpamConfig => "IPAMConfig",
+            Self::IpReservation => "IPReservation",
+            Self::Tier => "Tier",
         }
     }
 
@@ -77,6 +93,14 @@ impl EditableKind {
             Self::IpPool => "ippools",
             Self::BgpConfiguration => "bgpconfigurations",
             Self::BgpPeer => "bgppeers",
+            Self::HostEndpoint => "hostendpoints",
+            Self::NetworkSet => "networksets",
+            Self::GlobalNetworkSet => "globalnetworksets",
+            Self::FelixConfiguration => "felixconfigurations",
+            Self::KubeControllersConfiguration => "kubecontrollersconfigurations",
+            Self::IpamConfig => "ipamconfigs",
+            Self::IpReservation => "ipreservations",
+            Self::Tier => "tiers",
         }
     }
 
@@ -92,7 +116,15 @@ impl EditableKind {
             | Self::StagedKubernetesNetworkPolicy
             | Self::IpPool
             | Self::BgpConfiguration
-            | Self::BgpPeer => ("projectcalico.org", "v3"),
+            | Self::BgpPeer
+            | Self::HostEndpoint
+            | Self::NetworkSet
+            | Self::GlobalNetworkSet
+            | Self::FelixConfiguration
+            | Self::KubeControllersConfiguration
+            | Self::IpamConfig
+            | Self::IpReservation
+            | Self::Tier => ("projectcalico.org", "v3"),
         }
     }
 
@@ -109,7 +141,15 @@ impl EditableKind {
             | Self::StagedKubernetesNetworkPolicy
             | Self::IpPool
             | Self::BgpConfiguration
-            | Self::BgpPeer => "projectcalico.org/v3",
+            | Self::BgpPeer
+            | Self::HostEndpoint
+            | Self::NetworkSet
+            | Self::GlobalNetworkSet
+            | Self::FelixConfiguration
+            | Self::KubeControllersConfiguration
+            | Self::IpamConfig
+            | Self::IpReservation
+            | Self::Tier => "projectcalico.org/v3",
         }
     }
 
@@ -122,6 +162,13 @@ impl EditableKind {
                 | Self::IpPool
                 | Self::BgpConfiguration
                 | Self::BgpPeer
+                | Self::HostEndpoint
+                | Self::GlobalNetworkSet
+                | Self::FelixConfiguration
+                | Self::KubeControllersConfiguration
+                | Self::IpamConfig
+                | Self::IpReservation
+                | Self::Tier
         )
     }
 
@@ -137,6 +184,14 @@ impl EditableKind {
                 | Self::IpPool
                 | Self::BgpConfiguration
                 | Self::BgpPeer
+                | Self::HostEndpoint
+                | Self::NetworkSet
+                | Self::GlobalNetworkSet
+                | Self::FelixConfiguration
+                | Self::KubeControllersConfiguration
+                | Self::IpamConfig
+                | Self::IpReservation
+                | Self::Tier
         )
     }
 
@@ -148,6 +203,29 @@ impl EditableKind {
             "StagedNetworkPolicy" => Some(Self::StagedNetworkPolicy),
             "StagedGlobalNetworkPolicy" => Some(Self::StagedGlobalNetworkPolicy),
             "StagedKubernetesNetworkPolicy" => Some(Self::StagedKubernetesNetworkPolicy),
+            _ => None,
+        }
+    }
+
+    /// Map any Calico resource kind to its editable manifest kind.
+    pub fn from_calico_kind(kind: &str) -> Option<Self> {
+        match kind {
+            "NetworkPolicy" => Some(Self::NetworkPolicy),
+            "GlobalNetworkPolicy" => Some(Self::GlobalNetworkPolicy),
+            "StagedNetworkPolicy" => Some(Self::StagedNetworkPolicy),
+            "StagedGlobalNetworkPolicy" => Some(Self::StagedGlobalNetworkPolicy),
+            "StagedKubernetesNetworkPolicy" => Some(Self::StagedKubernetesNetworkPolicy),
+            "IPPool" => Some(Self::IpPool),
+            "BGPConfiguration" => Some(Self::BgpConfiguration),
+            "BGPPeer" => Some(Self::BgpPeer),
+            "HostEndpoint" => Some(Self::HostEndpoint),
+            "NetworkSet" => Some(Self::NetworkSet),
+            "GlobalNetworkSet" => Some(Self::GlobalNetworkSet),
+            "FelixConfiguration" => Some(Self::FelixConfiguration),
+            "KubeControllersConfiguration" => Some(Self::KubeControllersConfiguration),
+            "IPAMConfig" => Some(Self::IpamConfig),
+            "IPReservation" => Some(Self::IpReservation),
+            "Tier" => Some(Self::Tier),
             _ => None,
         }
     }
@@ -259,6 +337,15 @@ pub fn create_template(kind: EditableKind, namespace: &str) -> String {
         }
         EditableKind::BgpConfiguration => "spec:\n  asNumber: 64512\n",
         EditableKind::BgpPeer => "spec:\n  peerIP: 192.0.2.1\n  asNumber: 64512\n",
+        EditableKind::HostEndpoint => "spec:\n  node: node-1\n  interfaceName: eth0\n",
+        EditableKind::NetworkSet | EditableKind::GlobalNetworkSet => {
+            "spec:\n  nets:\n    - 10.0.0.0/24\n"
+        }
+        EditableKind::FelixConfiguration => "spec:\n  logSeverityScreen: Info\n",
+        EditableKind::KubeControllersConfiguration => "spec: {}\n",
+        EditableKind::IpamConfig => "spec:\n  strictAffinity: false\n  autoAllocateBlocks: true\n",
+        EditableKind::IpReservation => "spec:\n  reservedCIDRs:\n    - 10.0.0.1/32\n",
+        EditableKind::Tier => "spec:\n  order: 500\n",
         EditableKind::Pod | EditableKind::Service => return String::new(),
     };
     if kind.is_namespaced() {
@@ -302,7 +389,10 @@ impl KubeClient {
         name: &str,
     ) -> Result<Snapshot> {
         let api = self.editable_api(kind, namespace);
-        let object = api.get(name).await?;
+        let object = api
+            .get(name)
+            .await
+            .map_err(|error| api_error(kind, error))?;
         let version = object
             .resource_version()
             .ok_or_else(|| Error::InvalidResource("Missing resourceVersion".into()))?;
@@ -332,7 +422,8 @@ impl KubeClient {
         let proposed = self
             .editable_api(kind, namespace)
             .patch(&name, &apply_params().dry_run(), &Patch::Merge(&patch))
-            .await?;
+            .await
+            .map_err(|error| api_error(kind, error))?;
         let before = &original.yaml;
         let after = editable_yaml(proposed)?;
         let diff = similar::TextDiff::from_lines(before, &after)
@@ -375,7 +466,8 @@ impl KubeClient {
                 },
                 &dynamic,
             )
-            .await?;
+            .await
+            .map_err(|error| api_error(kind, error))?;
         let after = editable_yaml(proposed)?;
         let diff = similar::TextDiff::from_lines("", &after)
             .unified_diff()
@@ -404,14 +496,17 @@ impl KubeClient {
         let api = self.editable_api(preview.kind, &preview.namespace);
         if preview.creating {
             let object = dynamic_object(preview.payload)?;
-            api.create(&PostParams::default(), &object).await?;
+            api.create(&PostParams::default(), &object)
+                .await
+                .map_err(|error| api_error(preview.kind, error))?;
         } else {
             api.patch(
                 &preview.name,
                 &apply_params(),
                 &Patch::Merge(&preview.payload),
             )
-            .await?;
+            .await
+            .map_err(|error| api_error(preview.kind, error))?;
         }
         Ok(AppliedManifest {
             kind: preview.kind,
@@ -437,9 +532,31 @@ impl KubeClient {
         }
         self.editable_api(kind, namespace)
             .delete(name, &DeleteParams::default())
-            .await?;
+            .await
+            .map_err(|error| api_error(kind, error))?;
         Ok(())
     }
+}
+
+fn api_error(kind: EditableKind, error: kube::Error) -> Error {
+    if kind.is_calico() {
+        match &error {
+            kube::Error::Api(status) if status.code == 404 => {
+                return Error::NotFound(format!(
+                    "projectcalico.org/v3 {} is unavailable or the object was not found (404). Check the Calico API server or native v3 CRDs and the resource name.",
+                    kind.label()
+                ));
+            }
+            kube::Error::Api(status) if status.code == 403 => {
+                return Error::NotPermitted(format!(
+                    "projectcalico.org/v3 {} is forbidden (403). Check RBAC for projectcalico.org.",
+                    kind.label()
+                ));
+            }
+            _ => {}
+        }
+    }
+    Error::from(error)
 }
 
 fn apply_params() -> PatchParams {
@@ -904,6 +1021,14 @@ status:
             EditableKind::IpPool,
             EditableKind::BgpConfiguration,
             EditableKind::BgpPeer,
+            EditableKind::HostEndpoint,
+            EditableKind::NetworkSet,
+            EditableKind::GlobalNetworkSet,
+            EditableKind::FelixConfiguration,
+            EditableKind::KubeControllersConfiguration,
+            EditableKind::IpamConfig,
+            EditableKind::IpReservation,
+            EditableKind::Tier,
         ] {
             assert!(kind.is_calico());
             assert_eq!(kind.api_version(), "projectcalico.org/v3");
@@ -929,6 +1054,20 @@ status:
             Some(EditableKind::GlobalNetworkPolicy)
         );
         assert_eq!(EditableKind::from_calico_policy_kind("Unknown"), None);
+        assert_eq!(
+            EditableKind::from_calico_kind("HostEndpoint"),
+            Some(EditableKind::HostEndpoint)
+        );
+        assert_eq!(
+            EditableKind::from_calico_kind("Tier"),
+            Some(EditableKind::Tier)
+        );
+        assert_eq!(EditableKind::from_calico_kind("Installation"), None);
+        assert_eq!(resource_ref(EditableKind::Tier, "", "security"), "security");
+        assert_eq!(
+            resource_ref(EditableKind::NetworkSet, "prod", "partners"),
+            "prod/partners"
+        );
         let cluster_with_namespace = r#"apiVersion: projectcalico.org/v3
 kind: IPPool
 metadata:
@@ -1138,5 +1277,36 @@ spec:
             .await
             .unwrap();
         server.await.unwrap();
+    }
+
+    #[test]
+    fn calico_api_errors_explain_missing_v3_and_rbac() {
+        let status = |code: u16, reason: &str| -> kube::Error {
+            let status: kube::core::Status = serde_json::from_value(json!({
+                "apiVersion": "v1",
+                "kind": "Status",
+                "metadata": {},
+                "status": "Failure",
+                "message": "denied",
+                "reason": reason,
+                "code": code
+            }))
+            .unwrap();
+            kube::Error::Api(status.into())
+        };
+        let missing = api_error(EditableKind::Tier, status(404, "NotFound"));
+        assert!(matches!(
+            missing,
+            Error::NotFound(message)
+                if message.contains("projectcalico.org/v3") && message.contains("404")
+        ));
+        let forbidden = api_error(EditableKind::HostEndpoint, status(403, "Forbidden"));
+        assert!(matches!(
+            forbidden,
+            Error::NotPermitted(message)
+                if message.contains("projectcalico.org/v3") && message.contains("403")
+        ));
+        let builtin = api_error(EditableKind::ConfigMap, status(404, "NotFound"));
+        assert!(matches!(builtin, Error::KubeClient(_)));
     }
 }
