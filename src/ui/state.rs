@@ -2278,6 +2278,11 @@ impl AppState {
                 });
             };
 
+        // Optional resources skipped because of RBAC/API failures.
+        for warning in &snapshot.access_warnings {
+            push(CalicoDiagnosticSeverity::Warning, "Access", warning.clone());
+        }
+
         // Component pod health, readiness, restarts and container states.
         for pod in self.calico_component_pods() {
             let unhealthy = !matches!(
@@ -4327,6 +4332,7 @@ mod tests {
                 age_secs: 120,
             }],
             v3: crate::kube_client::calico::CalicoV3Status::Available,
+            access_warnings: Vec::new(),
             node_status_available: true,
             node_statuses: vec![crate::kube_client::calico::CalicoNodeStatus {
                 name: "node-1".into(),
@@ -4633,6 +4639,69 @@ mod tests {
     }
 
     #[test]
+    fn calico_view_disables_edits_for_forbidden_and_error_v3() {
+        for (status, needle) in [
+            (crate::kube_client::calico::CalicoV3Status::Forbidden, "403"),
+            (
+                crate::kube_client::calico::CalicoV3Status::Error(
+                    "projectcalico.org/v3 probe failed".into(),
+                ),
+                "probe failed",
+            ),
+        ] {
+            let mut state = test_state();
+            let mut snapshot = calico_snapshot();
+            snapshot.v3 = status;
+            state.apply(Update::Calico(Some(snapshot)));
+            state.active_tab = NavTab::Calico;
+            let mut rt = rune::Runtime::new(
+                state,
+                crate::ui::views::root_view,
+                (1400.0, 1600.0),
+                rune::Env::new(true, 1.0),
+            );
+            rt.frame(0.0);
+            rt.frame(0.3);
+
+            let texts: Vec<String> = rt
+                .elements()
+                .into_iter()
+                .filter_map(|element| element.text)
+                .collect();
+            assert!(
+                texts.iter().any(|text| text.contains(needle)
+                    && (text.contains("read-only") || text.contains("disabled"))),
+                "{texts:?}"
+            );
+            assert!(
+                texts
+                    .iter()
+                    .any(|text| text == "read-only · v3 unavailable")
+            );
+            for key in [
+                "create-IPPool",
+                "create-NetworkPolicy",
+                "edit-GlobalNetworkPolicy:allow-web",
+                "edit-Tier:security",
+            ] {
+                assert!(rt.find(key).is_none(), "{key} should be hidden");
+            }
+
+            rt.update(|st, _| {
+                st.create_manifest(EditableKind::IpPool, "");
+                assert!(st.manifest_editor.is_none());
+                assert!(st.toasts.iter().any(|toast| toast.title.contains(needle)));
+                st.edit_manifest(EditableKind::GlobalNetworkPolicy, "", "allow-web");
+                assert!(st.manifest_editor.is_none());
+                assert!(st.toasts.iter().any(|toast| toast.title.contains(needle)));
+                st.confirm_delete_resource(EditableKind::Tier, "", "security");
+                assert!(st.confirm_dialog.is_none());
+                assert!(st.delete_preview.is_none());
+            });
+        }
+    }
+
+    #[test]
     fn calico_pool_delete_preview_merges_ipam_usage_warning() {
         let mut state = test_state();
         state.apply(Update::Calico(Some(calico_snapshot())));
@@ -4724,6 +4793,24 @@ mod tests {
         rt.frame(0.3);
         assert!(rt.find("confirm-apply").is_some());
         assert!(rt.find("ack-risk").is_none());
+        let (x, y) = rt.find("confirm-apply").expect("confirm apply button");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(
+            rt.state
+                .manifest_editor
+                .as_ref()
+                .is_some_and(|editor| editor.busy)
+        );
+        assert!(rt.find("confirm-apply").is_none());
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            UiEvent::ApplyManifestEdit { request: r, preview }
+                if r == request
+                    && preview.warnings.len() == 1
+                    && preview.warnings[0].contains("Default IP pool")
+        ));
     }
 
     #[test]
@@ -4770,6 +4857,93 @@ mod tests {
                 .unwrap()
                 .contains("overlaps existing pool default-ipv4-ippool")
         );
+    }
+
+    #[test]
+    fn calico_access_warnings_render_partial_view_and_diagnostics() {
+        let warning = "Could not list IPAMBlock: 403 Forbidden";
+        let mut state = test_state();
+        let mut snapshot = calico_snapshot();
+        snapshot.access_warnings = vec![warning.into()];
+        state.apply(Update::Calico(Some(snapshot)));
+        state.active_tab = NavTab::Calico;
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::ui::views::root_view,
+            (1400.0, 1700.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.3);
+
+        assert!(rt.find("calico-access-warnings").is_some());
+        let texts: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter_map(|element| element.text)
+            .collect();
+        for expected in ["Partial Calico view", warning] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing {expected:?} in {texts:?}"
+            );
+        }
+        let diagnostics = rt.state.calico_diagnostics();
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.severity == CalicoDiagnosticSeverity::Warning
+                && diagnostic.category == "Access"
+                && diagnostic.message == warning
+        }));
+    }
+
+    #[test]
+    fn calico_delete_preview_error_is_shown_and_can_be_closed() {
+        let mut state = test_state();
+        state.apply(Update::Calico(Some(calico_snapshot())));
+        state.active_tab = NavTab::Calico;
+        state.confirm_delete_resource(EditableKind::IpPool, "", "default-ipv4-ippool");
+        let request = state
+            .delete_preview
+            .as_ref()
+            .expect("delete preview")
+            .request;
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::ui::views::root_view,
+            (1400.0, 1400.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.3);
+        assert!(rt.find("confirm-delete-preview").is_none());
+        assert!(rt.find("cancel-delete-preview").is_some());
+
+        rt.update(|st, _| {
+            st.apply(Update::DeletePreviewResult {
+                request,
+                result: Err(
+                    "projectcalico.org/v3 IPPool delete dry-run failed: 403 Forbidden".into(),
+                ),
+            });
+        });
+        rt.frame(0.3);
+        let texts: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter_map(|element| element.text)
+            .collect();
+        assert!(texts.iter().any(|text| {
+            text.contains("projectcalico.org/v3 IPPool delete dry-run failed")
+                && text.contains("403")
+        }));
+        assert!(rt.find("confirm-delete-preview").is_none());
+        let (x, y) = rt
+            .find("cancel-delete-preview")
+            .expect("close delete preview");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.3);
+        assert!(rt.state.delete_preview.is_none());
     }
 
     #[test]

@@ -74,6 +74,9 @@ pub struct CalicoSnapshot {
     /// False when the CalicoNodeStatus CRD is not installed.
     #[serde(default)]
     pub node_status_available: bool,
+    /// Optional Calico resources skipped because the API refused or failed to list them.
+    #[serde(default)]
+    pub access_warnings: Vec<String>,
 }
 
 impl CalicoSnapshot {
@@ -292,36 +295,57 @@ pub struct CalicoBgpPeer {
 
 impl KubeClient {
     /// Load the read-only Calico snapshot; `None` when Calico is not installed.
+    ///
+    /// A missing CRD (404) is treated as absent, not as an error. If a core
+    /// discovery read fails (for example 403), the snapshot is returned only
+    /// when the other core read still succeeded; skipped optional resources are
+    /// listed in [`CalicoSnapshot::access_warnings`] so the UI can show a
+    /// partial view instead of failing the entire refresh.
     #[instrument(skip(self))]
     pub async fn list_calico(&self) -> Result<Option<CalicoSnapshot>> {
         let installations = self
             .list_calico_resource(OPERATOR_GROUP, "v1", "Installation", "installations")
-            .await?;
+            .await;
         let pools = self
             .list_calico_resource(CALICO_GROUP, "v1", "IPPool", "ippools")
-            .await?;
-        if installations.is_none() && pools.is_none() {
-            return Ok(None);
+            .await;
+        if !matches!(&installations, Ok(Some(_))) && !matches!(&pools, Ok(Some(_))) {
+            return match (installations, pools) {
+                // When either read failed we cannot prove Calico is absent, so
+                // keep the error for the caller (and retry on the next refresh).
+                (Err(error), _) | (_, Err(error)) => Err(error),
+                _ => Ok(None),
+            };
         }
 
-        let mut installations = installations.unwrap_or_default();
-        let pools = pools.unwrap_or_default();
-        let blocks = self
-            .list_calico_resource(CALICO_GROUP, "v1", "IPAMBlock", "ipamblocks")
-            .await?
-            .unwrap_or_default();
-        let affinities = self
-            .list_calico_resource(CALICO_GROUP, "v1", "BlockAffinity", "blockaffinities")
-            .await?
-            .unwrap_or_default();
-        let bgp_configs = self
-            .list_calico_resource(CALICO_GROUP, "v1", "BGPConfiguration", "bgpconfigurations")
-            .await?
-            .unwrap_or_default();
-        let bgp_peers = self
-            .list_calico_resource(CALICO_GROUP, "v1", "BGPPeer", "bgppeers")
-            .await?
-            .unwrap_or_default();
+        let mut access_warnings = Vec::new();
+        let installations = absorb_calico_list("Installation", installations, &mut access_warnings);
+        let pools = absorb_calico_list("IPPool", pools, &mut access_warnings);
+
+        let blocks = absorb_calico_list(
+            "IPAMBlock",
+            self.list_calico_resource(CALICO_GROUP, "v1", "IPAMBlock", "ipamblocks")
+                .await,
+            &mut access_warnings,
+        );
+        let affinities = absorb_calico_list(
+            "BlockAffinity",
+            self.list_calico_resource(CALICO_GROUP, "v1", "BlockAffinity", "blockaffinities")
+                .await,
+            &mut access_warnings,
+        );
+        let bgp_configs = absorb_calico_list(
+            "BGPConfiguration",
+            self.list_calico_resource(CALICO_GROUP, "v1", "BGPConfiguration", "bgpconfigurations")
+                .await,
+            &mut access_warnings,
+        );
+        let bgp_peers = absorb_calico_list(
+            "BGPPeer",
+            self.list_calico_resource(CALICO_GROUP, "v1", "BGPPeer", "bgppeers")
+                .await,
+            &mut access_warnings,
+        );
 
         let mut policies = Vec::new();
         for (kind, plural) in [
@@ -334,16 +358,17 @@ impl KubeClient {
                 "stagedkubernetesnetworkpolicies",
             ),
         ] {
-            if let Some(items) = self
-                .list_calico_resource(CALICO_GROUP, "v1", kind, plural)
-                .await?
-            {
-                policies.extend(
-                    items
-                        .into_iter()
-                        .map(|object| calico_policy_to_summary(kind, object)),
-                );
-            }
+            let items = absorb_calico_list(
+                kind,
+                self.list_calico_resource(CALICO_GROUP, "v1", kind, plural)
+                    .await,
+                &mut access_warnings,
+            );
+            policies.extend(
+                items
+                    .into_iter()
+                    .map(|object| calico_policy_to_summary(kind, object)),
+            );
         }
         policies.sort_by(|a, b| {
             a.kind
@@ -372,28 +397,32 @@ impl KubeClient {
             ("IPReservation", "ipreservations"),
             ("Tier", "tiers"),
         ] {
-            if let Some(items) = self
-                .list_calico_resource(CALICO_GROUP, "v1", kind, plural)
-                .await?
-            {
-                resources.extend(
-                    items
-                        .into_iter()
-                        .map(|object| resource_summary(kind, object)),
-                );
-            }
+            let items = absorb_calico_list(
+                kind,
+                self.list_calico_resource(CALICO_GROUP, "v1", kind, plural)
+                    .await,
+                &mut access_warnings,
+            );
+            resources.extend(
+                items
+                    .into_iter()
+                    .map(|object| resource_summary(kind, object)),
+            );
         }
         resources.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.name.cmp(&b.name)));
 
-        let node_statuses_raw = self
+        let node_statuses_result = self
             .list_calico_resource(CALICO_GROUP, "v1", "CalicoNodeStatus", "caliconodestatuses")
-            .await?;
-        let node_status_available = node_statuses_raw.is_some();
-        let mut node_statuses: Vec<_> = node_statuses_raw
-            .unwrap_or_default()
-            .into_iter()
-            .map(calico_node_status_to_summary)
-            .collect();
+            .await;
+        let node_status_available = matches!(&node_statuses_result, Ok(Some(_)));
+        let mut node_statuses: Vec<_> = absorb_calico_list(
+            "CalicoNodeStatus",
+            node_statuses_result,
+            &mut access_warnings,
+        )
+        .into_iter()
+        .map(calico_node_status_to_summary)
+        .collect();
         node_statuses.sort_by(|a, b| a.name.cmp(&b.name));
 
         let mut pools: Vec<_> = pools.into_iter().map(ip_pool_to_summary).collect();
@@ -417,6 +446,7 @@ impl KubeClient {
             .collect();
         ipam_blocks.sort_by(|a, b| a.cidr.cmp(&b.cidr));
 
+        let mut installations = installations;
         installations.sort_by_key(|object| object.name_any());
         let installation = installations
             .into_iter()
@@ -436,6 +466,7 @@ impl KubeClient {
             v3,
             node_statuses,
             node_status_available,
+            access_warnings,
         }))
     }
 
@@ -468,6 +499,21 @@ impl KubeClient {
             // A missing CRD is not an error: optional Calico pieces stay empty.
             Err(kube::Error::Api(response)) if response.code == 404 => Ok(None),
             Err(error) => Err(Error::from(error)),
+        }
+    }
+}
+
+fn absorb_calico_list<T>(
+    kind: &str,
+    result: Result<Option<Vec<T>>>,
+    warnings: &mut Vec<String>,
+) -> Vec<T> {
+    match result {
+        Ok(Some(items)) => items,
+        Ok(None) => Vec::new(),
+        Err(error) => {
+            warnings.push(format!("Could not list {kind}: {error}"));
+            Vec::new()
         }
     }
 }
@@ -857,6 +903,64 @@ mod tests {
             },
             data,
         }
+    }
+
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    async fn respond_json(
+        stream: &mut tokio::net::TcpStream,
+        code: u16,
+        reason: &str,
+        body: &Value,
+    ) {
+        let body = body.to_string();
+        let response = format!(
+            "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+    }
+
+    fn status_body(code: u16, reason: &str, message: &str) -> Value {
+        json!({
+            "apiVersion": "v1",
+            "kind": "Status",
+            "metadata": {},
+            "status": "Failure",
+            "message": message,
+            "reason": reason,
+            "code": code
+        })
+    }
+
+    fn list_body(api_version: &str, kind: &str, items: Vec<Value>) -> Value {
+        json!({
+            "apiVersion": api_version,
+            "kind": format!("{kind}List"),
+            "metadata": {},
+            "items": items
+        })
+    }
+
+    async fn read_request_path(stream: &mut BufReader<tokio::net::TcpStream>) -> String {
+        let mut line = String::new();
+        stream.read_line(&mut line).await.unwrap();
+        let path = line
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or_default()
+            .split('?')
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        loop {
+            line.clear();
+            assert!(stream.read_line(&mut line).await.unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        path
     }
 
     #[test]
@@ -1460,5 +1564,178 @@ mod tests {
         assert!(!utilization[0].is_high());
         assert!(utilization[1].is_full());
         assert!(utilization[1].is_high());
+    }
+
+    #[tokio::test]
+    async fn calico_snapshot_survives_partial_forbidden_resources() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = kube::Client::try_from(kube::Config::new(url.parse().unwrap())).unwrap();
+        let kube = KubeClient::from_client(client);
+        let server = tokio::spawn(async move {
+            for _ in 0..21 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(socket);
+                let path = read_request_path(&mut stream).await;
+                let (code, reason, body) = match path.as_str() {
+                    "/apis/operator.tigera.io/v1/installations" => (
+                        200,
+                        "OK",
+                        list_body(
+                            "operator.tigera.io/v1",
+                            "Installation",
+                            vec![json!({
+                                "metadata": { "name": "default" },
+                                "spec": { "variant": "Calico" }
+                            })],
+                        ),
+                    ),
+                    "/apis/crd.projectcalico.org/v1/ippools" => (
+                        200,
+                        "OK",
+                        list_body(
+                            "crd.projectcalico.org/v1",
+                            "IPPool",
+                            vec![json!({
+                                "metadata": { "name": "default-ipv4-ippool" },
+                                "spec": { "cidr": "10.244.0.0/16", "blockSize": 26 }
+                            })],
+                        ),
+                    ),
+                    "/apis/crd.projectcalico.org/v1/ipamblocks"
+                    | "/apis/crd.projectcalico.org/v1/networkpolicies"
+                    | "/apis/crd.projectcalico.org/v1/caliconodestatuses" => (
+                        403,
+                        "Forbidden",
+                        status_body(403, "Forbidden", &format!("{path} is forbidden")),
+                    ),
+                    "/apis/projectcalico.org/v3" => {
+                        (404, "Not Found", status_body(404, "NotFound", "not found"))
+                    }
+                    _ => (
+                        200,
+                        "OK",
+                        list_body("crd.projectcalico.org/v1", "List", vec![]),
+                    ),
+                };
+                respond_json(stream.get_mut(), code, reason, &body).await;
+            }
+        });
+
+        let snapshot = kube
+            .list_calico()
+            .await
+            .unwrap()
+            .expect("core resources were readable");
+        assert_eq!(snapshot.pools.len(), 1);
+        assert_eq!(snapshot.pools[0].cidr, "10.244.0.0/16");
+        assert_eq!(
+            snapshot
+                .installation
+                .as_ref()
+                .map(|installation| installation.name.as_str()),
+            Some("default")
+        );
+        assert_eq!(snapshot.v3, CalicoV3Status::Unavailable);
+        assert!(!snapshot.node_status_available);
+        assert_eq!(
+            snapshot.access_warnings.len(),
+            3,
+            "{:?}",
+            snapshot.access_warnings
+        );
+        for kind in ["IPAMBlock", "NetworkPolicy", "CalicoNodeStatus"] {
+            assert!(
+                snapshot
+                    .access_warnings
+                    .iter()
+                    .any(|warning| warning.contains(kind)),
+                "missing warning for {kind}: {:?}",
+                snapshot.access_warnings
+            );
+        }
+        server.await.unwrap();
+    }
+
+    async fn list_calico_core_responses(
+        installations: (u16, &'static str, &'static str),
+        pools: (u16, &'static str, &'static str),
+    ) -> Result<Option<CalicoSnapshot>> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = kube::Client::try_from(kube::Config::new(url.parse().unwrap())).unwrap();
+        let kube = KubeClient::from_client(client);
+        let server = tokio::spawn(async move {
+            for (code, reason, message) in [installations, pools] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(socket);
+                let _ = read_request_path(&mut stream).await;
+                let body = status_body(code, reason, message);
+                respond_json(stream.get_mut(), code, reason, &body).await;
+            }
+        });
+        let result = kube.list_calico().await;
+        server.await.unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn calico_core_forbidden_is_an_error_not_absence() {
+        let error = list_calico_core_responses(
+            (403, "Forbidden", "installations is forbidden"),
+            (403, "Forbidden", "ippools is forbidden"),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("403") || error.to_lowercase().contains("forbidden"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn calico_core_mixed_404_and_403_is_an_error_not_absence() {
+        let error = list_calico_core_responses(
+            (404, "Not Found", "not found"),
+            (403, "Forbidden", "ippools is forbidden"),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("403") || error.to_lowercase().contains("forbidden"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a live Calico cluster via KUBECONFIG or ~/.kube/config"]
+    async fn live_calico_snapshot_reports_cluster_state() {
+        let kube = KubeClient::new(None)
+            .await
+            .expect("connect to the configured Kubernetes cluster");
+        let snapshot = kube
+            .list_calico()
+            .await
+            .expect("list Calico resources")
+            .expect("the live cluster should have Calico CRDs");
+        eprintln!(
+            "live Calico snapshot: installation={:?}, pools={}, blocks={}, policies={}, bgp_configs={}, bgp_peers={}, resources={}, node_statuses={}, node_status_available={}, v3={:?}, access_warnings={:?}",
+            snapshot
+                .installation
+                .as_ref()
+                .map(|value| value.name.as_str()),
+            snapshot.pools.len(),
+            snapshot.ipam_blocks.len(),
+            snapshot.policies.len(),
+            snapshot.bgp_configs.len(),
+            snapshot.bgp_peers.len(),
+            snapshot.resources.len(),
+            snapshot.node_statuses.len(),
+            snapshot.node_status_available,
+            snapshot.v3,
+            snapshot.access_warnings
+        );
     }
 }

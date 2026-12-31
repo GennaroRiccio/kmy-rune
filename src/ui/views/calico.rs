@@ -67,6 +67,9 @@ pub fn view(s: &AppState, t: &tok::Theme) -> El {
     if let Some(notice) = snapshot.v3.notice() {
         page = page.child(v3_notice(&notice, t));
     }
+    if !snapshot.access_warnings.is_empty() {
+        page = page.child(access_warnings_notice(&snapshot.access_warnings, t));
+    }
     page = page
         .child(status_card(s, t))
         .child(diagnostics_section(s, t))
@@ -92,6 +95,35 @@ fn v3_notice(message: &str, t: &tok::Theme) -> El {
             .w_full()
             .wrap(),
     )
+}
+
+fn access_warnings_notice(warnings: &[String], t: &tok::Theme) -> El {
+    let mut block = card(t)
+        .w_full()
+        .key("calico-access-warnings")
+        .gap(tok::space::S1)
+        .child(
+            text("Partial Calico view")
+                .font(type_::SECTION)
+                .color(theme::warn()),
+        )
+        .child(
+            text("Some Calico resources could not be read with the current permissions; the view below is incomplete.")
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .w_full()
+                .wrap(),
+        );
+    for warning in warnings {
+        block = block.child(
+            text(warning.clone())
+                .font(type_::LABEL)
+                .color(t.text)
+                .w_full()
+                .wrap_anywhere(),
+        );
+    }
+    block
 }
 
 fn diagnostics_section(s: &AppState, t: &tok::Theme) -> El {
