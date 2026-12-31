@@ -6,14 +6,15 @@ use rune::tok::{self, type_};
 use rune::{El, col, el, row, text};
 
 use crate::kube_client::calico::{
-    CalicoBgpConfig, CalicoBgpPeer, CalicoIpPool, CalicoIpamBlock, CalicoPolicy,
-    CalicoResourceSummary,
+    CalicoBgpAgent, CalicoBgpConfig, CalicoBgpPeer, CalicoIpPool, CalicoIpamBlock,
+    CalicoNodeStatus, CalicoPolicy, CalicoPoolUtilization, CalicoResourceSummary,
 };
+use crate::kube_client::events::EventType;
 use crate::kube_client::manifest::EditableKind;
 use crate::ui::components::{
     age, button, card, cell, cell_muted, detail_panel, pill, section_title, table_header,
 };
-use crate::ui::state::AppState;
+use crate::ui::state::{AppState, CalicoDiagnosticSeverity};
 use crate::ui::theme;
 use crate::ui::views::manifest::{create_button, delete_button, edit_button};
 
@@ -68,11 +69,14 @@ pub fn view(s: &AppState, t: &tok::Theme) -> El {
     }
     page = page
         .child(status_card(s, t))
+        .child(diagnostics_section(s, t))
         .child(pools_section(s, t, editable))
         .child(ipam_section(s, t))
         .child(policies_section(s, t, editable))
         .child(bgp_section(s, t, editable))
-        .child(resources_section(s, t, editable));
+        .child(bgp_status_section(s, t))
+        .child(resources_section(s, t, editable))
+        .child(calico_events_section(s, t));
 
     if let Some(policy) = s.selected_calico_policy_summary() {
         page = page.child(detail_panel(policy_detail(policy, editable, t)));
@@ -88,6 +92,57 @@ fn v3_notice(message: &str, t: &tok::Theme) -> El {
             .w_full()
             .wrap(),
     )
+}
+
+fn diagnostics_section(s: &AppState, t: &tok::Theme) -> El {
+    let diagnostics = s.calico_diagnostics();
+    let mut block = card(t).w_full().key("calico-diagnostics").child(
+        row()
+            .w_full()
+            .items_center()
+            .gap(tok::space::S3)
+            .child(section_title("Diagnostics", t))
+            .child(el().grow(1.0))
+            .child(
+                text(format!("{} finding(s)", diagnostics.len()))
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+            ),
+    );
+    if diagnostics.is_empty() {
+        block = block.child(
+            text("No Calico diagnostics detected.")
+                .font(type_::LABEL)
+                .color(theme::good()),
+        );
+        return block;
+    }
+    let mut rows = col().w_full().gap(tok::space::S1);
+    for (index, diagnostic) in diagnostics.iter().enumerate() {
+        let color = match diagnostic.severity {
+            CalicoDiagnosticSeverity::Critical => theme::bad(),
+            CalicoDiagnosticSeverity::Warning => theme::warn(),
+            CalicoDiagnosticSeverity::Info => theme::info(),
+        };
+        rows = rows.child(
+            row()
+                .w_full()
+                .gap(tok::space::S2)
+                .items_center()
+                .key(format!("calico-diagnostic-{index}"))
+                .child(el().w(80.0).child(pill(diagnostic.severity.label(), color)))
+                .child(el().w(70.0).child(cell_muted(diagnostic.category, 70.0, t)))
+                .child(
+                    text(diagnostic.message.clone())
+                        .font(type_::LABEL)
+                        .color(t.text)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                ),
+        );
+    }
+    block.child(rows)
 }
 
 fn status_card(s: &AppState, t: &tok::Theme) -> El {
@@ -129,6 +184,29 @@ fn status_card(s: &AppState, t: &tok::Theme) -> El {
                     t,
                 )),
         );
+        if !installation.conditions.is_empty() {
+            let mut conditions = row().w_full().flex_wrap().gap(tok::space::S2);
+            for condition in &installation.conditions {
+                let label = format!(
+                    "{}={}",
+                    condition.condition_type.as_deref().unwrap_or("Condition"),
+                    condition.status.as_deref().unwrap_or("Unknown")
+                );
+                let color = match (
+                    condition.condition_type.as_deref(),
+                    condition.status.as_deref(),
+                ) {
+                    (Some("Degraded"), Some("True")) => theme::bad(),
+                    (Some("Available"), Some("True")) | (Some("Degraded"), Some("False")) => {
+                        theme::good()
+                    }
+                    (Some("Progressing"), Some("True")) => theme::info(),
+                    _ => theme::warn(),
+                };
+                conditions = conditions.child(pill(&label, color));
+            }
+            block = block.child(conditions);
+        }
     } else {
         block = block.child(
             text("Calico CRDs detected, but no operator Installation object was found.")
@@ -184,6 +262,7 @@ fn status_card(s: &AppState, t: &tok::Theme) -> El {
                             theme::warn()
                         },
                     )))
+                    .child(cell_muted(format!("{} restarts", pod.restarts), 90.0, t))
                     .child(cell_muted(age(pod.age_secs), 60.0, t)),
             );
         }
@@ -363,6 +442,15 @@ fn ipam_section(s: &AppState, t: &tok::Theme) -> El {
         .map(|block| ipam_row(block, t))
         .collect();
     let total = s.calico.as_ref().map(|c| c.ipam_blocks.len()).unwrap_or(0);
+    let utilization: Vec<CalicoPoolUtilization> = s
+        .calico
+        .as_ref()
+        .map(|snapshot| snapshot.pool_utilization())
+        .unwrap_or_default();
+    let utilization_rows: Vec<El> = utilization
+        .iter()
+        .map(|entry| pool_utilization_row(entry, t))
+        .collect();
 
     col()
         .w_full()
@@ -390,6 +478,56 @@ fn ipam_section(s: &AppState, t: &tok::Theme) -> El {
         } else {
             stacked(rows)
         })
+        .child(
+            text("IPAM pool utilization")
+                .font(type_::SECTION)
+                .color(t.text)
+                .padding(tok::space::S2),
+        )
+        .child(table_header(
+            &[
+                ("Pool", 180.0),
+                ("CIDR", 140.0),
+                ("Blocks", 70.0),
+                ("Allocated", 90.0),
+                ("Total", 80.0),
+                ("Utilization", 140.0),
+            ],
+            t,
+        ))
+        .child(if utilization_rows.is_empty() {
+            empty_line("No Calico IP pools found.", t)
+        } else {
+            stacked(utilization_rows)
+        })
+}
+
+fn pool_utilization_row(utilization: &CalicoPoolUtilization, t: &tok::Theme) -> El {
+    let label = if utilization.total == 0 {
+        "no blocks".to_string()
+    } else {
+        format!("{:.1}%", utilization.percent())
+    };
+    let color = if utilization.is_full() {
+        theme::bad()
+    } else if utilization.is_high() {
+        theme::warn()
+    } else {
+        theme::good()
+    };
+    row()
+        .w_full()
+        .gap(tok::space::S3)
+        .px(tok::space::S3)
+        .py(6.0)
+        .items_center()
+        .key(format!("calico-pool-util-{}", utilization.pool))
+        .child(cell(&utilization.pool, 180.0, t))
+        .child(cell_muted(&utilization.cidr, 140.0, t))
+        .child(cell_muted(utilization.blocks.to_string(), 70.0, t))
+        .child(cell_muted(utilization.allocated.to_string(), 90.0, t))
+        .child(cell_muted(utilization.total.to_string(), 80.0, t))
+        .child(el().w(140.0).child(pill(&label, color)))
 }
 
 fn ipam_row(block: &CalicoIpamBlock, t: &tok::Theme) -> El {
@@ -720,6 +858,208 @@ fn bgp_section(s: &AppState, t: &tok::Theme, editable: bool) -> El {
         })
 }
 
+fn bgp_agent_text(agent: Option<&CalicoBgpAgent>) -> String {
+    let Some(agent) = agent else {
+        return "unset".into();
+    };
+    let mut parts = Vec::new();
+    if let Some(state) = &agent.state {
+        parts.push(state.clone());
+    }
+    if let Some(router_id) = &agent.router_id {
+        parts.push(format!("router={router_id}"));
+    }
+    if let Some(version) = &agent.version {
+        parts.push(format!("v{version}"));
+    }
+    if parts.is_empty() {
+        "unset".into()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+fn optional_count(value: Option<usize>) -> String {
+    value
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "unset".into())
+}
+
+fn bgp_status_section(s: &AppState, t: &tok::Theme) -> El {
+    let (statuses, available): (&[CalicoNodeStatus], bool) = s
+        .calico
+        .as_ref()
+        .map(|snapshot| {
+            (
+                snapshot.node_statuses.as_slice(),
+                snapshot.node_status_available,
+            )
+        })
+        .unwrap_or((&[], false));
+    let section = col().w_full().gap(tok::space::S1).child(section_heading(
+        "BGP session status",
+        statuses.len(),
+        statuses.len(),
+        "Reported by CalicoNodeStatus objects",
+        None,
+        t,
+    ));
+    if !available {
+        return section.child(empty_line(
+            "CalicoNodeStatus CRD is not available; BGP session status cannot be collected.",
+            t,
+        ));
+    }
+    if statuses.is_empty() {
+        return section.child(empty_line(
+            "No CalicoNodeStatus objects found; BGP session status is not reported.",
+            t,
+        ));
+    }
+    let rows: Vec<El> = statuses
+        .iter()
+        .map(|status| node_status_row(status, t))
+        .collect();
+    let mut peers = Vec::new();
+    for status in statuses {
+        let node = status.node.as_deref().unwrap_or(&status.name);
+        for peer in &status.peers {
+            peers.push(node_peer_row(node, &status.name, peer, t));
+        }
+    }
+    let mut section = section
+        .child(table_header(
+            &[
+                ("Node", 150.0),
+                ("BIRD v4", 200.0),
+                ("BIRD v6", 180.0),
+                ("Established v4/v6", 130.0),
+                ("Not established v4/v6", 140.0),
+                ("Routes v4/v6", 110.0),
+                ("Last updated", 170.0),
+                ("Age", 55.0),
+            ],
+            t,
+        ))
+        .child(stacked(rows));
+    section = section.child(
+        text("Reported BGP peers")
+            .font(type_::SECTION)
+            .color(t.text)
+            .padding(tok::space::S2),
+    );
+    section = section.child(table_header(
+        &[
+            ("Node", 150.0),
+            ("Family", 70.0),
+            ("Peer IP", 140.0),
+            ("Type", 80.0),
+            ("State", 130.0),
+            ("Since", 220.0),
+        ],
+        t,
+    ));
+    if peers.is_empty() {
+        section.child(empty_line("No BGP peers reported by CalicoNodeStatus.", t))
+    } else {
+        section.child(stacked(peers))
+    }
+}
+
+fn node_status_row(status: &CalicoNodeStatus, t: &tok::Theme) -> El {
+    let node = status.node.as_deref().unwrap_or(&status.name);
+    row()
+        .w_full()
+        .gap(tok::space::S3)
+        .px(tok::space::S3)
+        .py(6.0)
+        .items_center()
+        .key(format!("calico-node-status-{}", status.name))
+        .child(cell(node, 150.0, t))
+        .child(cell_muted(
+            bgp_agent_text(status.bird_v4.as_ref()),
+            200.0,
+            t,
+        ))
+        .child(cell_muted(
+            bgp_agent_text(status.bird_v6.as_ref()),
+            180.0,
+            t,
+        ))
+        .child(cell_muted(
+            format!(
+                "{} / {}",
+                optional_count(status.established_v4),
+                optional_count(status.established_v6)
+            ),
+            130.0,
+            t,
+        ))
+        .child(cell_muted(
+            format!(
+                "{} / {}",
+                optional_count(status.not_established_v4),
+                optional_count(status.not_established_v6)
+            ),
+            140.0,
+            t,
+        ))
+        .child(cell_muted(
+            format!("{} / {}", status.routes_v4, status.routes_v6),
+            110.0,
+            t,
+        ))
+        .child(cell_muted(
+            status
+                .last_updated
+                .clone()
+                .unwrap_or_else(|| "unset".into()),
+            170.0,
+            t,
+        ))
+        .child(cell_muted(age(status.age_secs), 55.0, t))
+}
+
+fn node_peer_row(
+    node: &str,
+    status_name: &str,
+    peer: &crate::kube_client::calico::CalicoBgpPeerStatus,
+    t: &tok::Theme,
+) -> El {
+    let established = peer.state.eq_ignore_ascii_case("Established");
+    row()
+        .w_full()
+        .gap(tok::space::S3)
+        .px(tok::space::S3)
+        .py(6.0)
+        .items_center()
+        .key(format!(
+            "calico-bgp-status-peer-{status_name}-{}-{}",
+            peer.family, peer.peer_ip
+        ))
+        .child(cell(node, 150.0, t))
+        .child(cell_muted(&peer.family, 70.0, t))
+        .child(cell(&peer.peer_ip, 140.0, t))
+        .child(cell_muted(
+            peer.peer_type.clone().unwrap_or_else(|| "unset".into()),
+            80.0,
+            t,
+        ))
+        .child(el().w(130.0).child(pill(
+            &peer.state,
+            if established {
+                theme::good()
+            } else {
+                theme::warn()
+            },
+        )))
+        .child(cell_muted(
+            peer.since.clone().unwrap_or_else(|| "unset".into()),
+            220.0,
+            t,
+        ))
+}
+
 fn resources_section(s: &AppState, t: &tok::Theme, editable: bool) -> El {
     let rows: Vec<El> = s
         .filtered_calico_resources()
@@ -815,6 +1155,76 @@ fn resource_row(resource: &CalicoResourceSummary, editable: bool, t: &tok::Theme
         ));
     }
     row
+}
+
+fn calico_events_section(s: &AppState, t: &tok::Theme) -> El {
+    let total = s.calico_events().count();
+    let events: Vec<_> = s.calico_events().take(15).collect();
+    let rows: Vec<El> = events
+        .iter()
+        .map(|event| {
+            let (label, color) = match event.event_type {
+                EventType::Warning => ("Warning", theme::warn()),
+                EventType::Normal => ("Normal", theme::good()),
+                EventType::Other(ref other) => (other.as_str(), theme::info()),
+            };
+            row()
+                .w_full()
+                .gap(tok::space::S3)
+                .px(tok::space::S3)
+                .py(6.0)
+                .items_center()
+                .key(format!("calico-event-{}/{}", event.namespace, event.name))
+                .child(el().w(90.0).child(pill(label, color)))
+                .child(cell(&event.reason, 170.0, t))
+                .child(cell(&event.object, 220.0, t))
+                .child(cell_muted(
+                    if event.namespace.is_empty() {
+                        "cluster"
+                    } else {
+                        &event.namespace
+                    },
+                    120.0,
+                    t,
+                ))
+                .child(cell_muted(age(event.age_secs), 60.0, t))
+                .child(
+                    text(event.message.clone())
+                        .font(type_::LABEL)
+                        .color(t.text)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                )
+        })
+        .collect();
+    col()
+        .w_full()
+        .gap(tok::space::S1)
+        .child(section_heading(
+            "Calico events",
+            events.len(),
+            total,
+            "Events involving Calico components or resources",
+            None,
+            t,
+        ))
+        .child(table_header(
+            &[
+                ("Type", 90.0),
+                ("Reason", 170.0),
+                ("Object", 220.0),
+                ("Namespace", 120.0),
+                ("Age", 60.0),
+                ("Message", 360.0),
+            ],
+            t,
+        ))
+        .child(if rows.is_empty() {
+            empty_line("No recent Calico events.", t)
+        } else {
+            stacked(rows)
+        })
 }
 
 fn bgp_config_row(config: &CalicoBgpConfig, editable: bool, t: &tok::Theme) -> El {

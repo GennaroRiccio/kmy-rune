@@ -68,6 +68,105 @@ pub struct CalicoSnapshot {
     pub resources: Vec<CalicoResourceSummary>,
     #[serde(default)]
     pub v3: CalicoV3Status,
+    /// CalicoNodeStatus summaries (BGP sessions, BIRD state and routes).
+    #[serde(default)]
+    pub node_statuses: Vec<CalicoNodeStatus>,
+    /// False when the CalicoNodeStatus CRD is not installed.
+    #[serde(default)]
+    pub node_status_available: bool,
+}
+
+impl CalicoSnapshot {
+    /// Per-pool IPAM allocation totals computed from overlapping IPAM blocks.
+    pub fn pool_utilization(&self) -> Vec<CalicoPoolUtilization> {
+        self.pools
+            .iter()
+            .map(|pool| {
+                let mut blocks = 0usize;
+                let mut allocated = 0usize;
+                let mut total = 0usize;
+                for block in &self.ipam_blocks {
+                    if super::manifest::cidr_overlaps(&block.cidr, &pool.cidr) {
+                        blocks += 1;
+                        allocated += block.allocated;
+                        total += block.total;
+                    }
+                }
+                CalicoPoolUtilization {
+                    pool: pool.name.clone(),
+                    cidr: pool.cidr.clone(),
+                    blocks,
+                    allocated,
+                    total,
+                }
+            })
+            .collect()
+    }
+}
+
+/// IPAM allocation totals for one IP pool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalicoPoolUtilization {
+    pub pool: String,
+    pub cidr: String,
+    pub blocks: usize,
+    pub allocated: usize,
+    pub total: usize,
+}
+
+impl CalicoPoolUtilization {
+    /// Allocated percentage, or 0 when no IPAM capacity is reported.
+    pub fn percent(&self) -> f64 {
+        if self.total == 0 {
+            0.0
+        } else {
+            self.allocated as f64 * 100.0 / self.total as f64
+        }
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.total > 0 && self.allocated >= self.total
+    }
+
+    pub fn is_high(&self) -> bool {
+        self.total > 0 && self.percent() >= 90.0
+    }
+}
+
+/// BIRD agent state reported in a CalicoNodeStatus.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalicoBgpAgent {
+    pub state: Option<String>,
+    pub router_id: Option<String>,
+    pub version: Option<String>,
+}
+
+/// One BGP peer session reported in a CalicoNodeStatus.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalicoBgpPeerStatus {
+    pub family: String,
+    pub peer_ip: String,
+    pub state: String,
+    pub since: Option<String>,
+    pub peer_type: Option<String>,
+}
+
+/// Summary of a CalicoNodeStatus (BGP sessions, BIRD agents and routes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalicoNodeStatus {
+    pub name: String,
+    pub node: Option<String>,
+    pub bird_v4: Option<CalicoBgpAgent>,
+    pub bird_v6: Option<CalicoBgpAgent>,
+    pub established_v4: Option<usize>,
+    pub not_established_v4: Option<usize>,
+    pub established_v6: Option<usize>,
+    pub not_established_v6: Option<usize>,
+    pub peers: Vec<CalicoBgpPeerStatus>,
+    pub routes_v4: usize,
+    pub routes_v6: usize,
+    pub last_updated: Option<String>,
+    pub age_secs: i64,
 }
 
 /// Generic summary for the remaining Calico resources shown in the overview.
@@ -87,6 +186,19 @@ pub struct CalicoInstallation {
     pub variant: Option<String>,
     pub bgp: Option<String>,
     pub encapsulation: Option<String>,
+    /// Status conditions reported by the operator Installation.
+    #[serde(default)]
+    pub conditions: Vec<CalicoInstallationCondition>,
+}
+
+/// One status condition on the operator Installation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalicoInstallationCondition {
+    pub condition_type: Option<String>,
+    pub status: Option<String>,
+    pub reason: Option<String>,
+    pub message: Option<String>,
+    pub last_transition_time: Option<String>,
 }
 
 /// Summary of a Calico IPPool.
@@ -273,6 +385,17 @@ impl KubeClient {
         }
         resources.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.name.cmp(&b.name)));
 
+        let node_statuses_raw = self
+            .list_calico_resource(CALICO_GROUP, "v1", "CalicoNodeStatus", "caliconodestatuses")
+            .await?;
+        let node_status_available = node_statuses_raw.is_some();
+        let mut node_statuses: Vec<_> = node_statuses_raw
+            .unwrap_or_default()
+            .into_iter()
+            .map(calico_node_status_to_summary)
+            .collect();
+        node_statuses.sort_by(|a, b| a.name.cmp(&b.name));
+
         let mut pools: Vec<_> = pools.into_iter().map(ip_pool_to_summary).collect();
         pools.sort_by(|a, b| a.name.cmp(&b.name));
         let mut bgp_configs: Vec<_> = bgp_configs.into_iter().map(bgp_config_to_summary).collect();
@@ -311,6 +434,8 @@ impl KubeClient {
             bgp_peers,
             resources,
             v3,
+            node_statuses,
+            node_status_available,
         }))
     }
 
@@ -344,6 +469,75 @@ impl KubeClient {
             Err(kube::Error::Api(response)) if response.code == 404 => Ok(None),
             Err(error) => Err(Error::from(error)),
         }
+    }
+}
+
+fn calico_node_status_to_summary(object: DynamicObject) -> CalicoNodeStatus {
+    let spec = object.data.get("spec");
+    let status = object.data.get("status");
+    let agent = status.and_then(|status| status.get("agent"));
+    let bgp = status.and_then(|status| status.get("bgp"));
+    let routes = status.and_then(|status| status.get("routes"));
+    let agent_summary = |key: &str| {
+        agent
+            .and_then(|agent| agent.get(key))
+            .map(|value| CalicoBgpAgent {
+                state: string_at(Some(value), "state"),
+                router_id: string_at(Some(value), "routerID"),
+                version: string_at(Some(value), "version"),
+            })
+    };
+    let mut peers = Vec::new();
+    for (family, key) in [("IPv4", "peersV4"), ("IPv6", "peersV6")] {
+        if let Some(items) = bgp.and_then(|bgp| bgp.get(key)).and_then(Value::as_array) {
+            for peer in items {
+                let state = string_at(Some(peer), "state").unwrap_or_else(|| "Unknown".into());
+                let Some(peer_ip) = string_at(Some(peer), "peerIP") else {
+                    continue;
+                };
+                peers.push(CalicoBgpPeerStatus {
+                    family: family.to_string(),
+                    peer_ip,
+                    state,
+                    since: string_at(Some(peer), "since"),
+                    peer_type: string_at(Some(peer), "type"),
+                });
+            }
+        }
+    }
+    let route_count = |key: &str| {
+        routes
+            .and_then(|routes| routes.get(key))
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0)
+    };
+    CalicoNodeStatus {
+        name: object.name_any(),
+        node: string_at(spec, "node"),
+        bird_v4: agent_summary("birdV4"),
+        bird_v6: agent_summary("birdV6"),
+        established_v4: bgp
+            .and_then(|bgp| bgp.get("numberEstablishedV4"))
+            .and_then(Value::as_u64)
+            .map(|value| value as usize),
+        not_established_v4: bgp
+            .and_then(|bgp| bgp.get("numberNotEstablishedV4"))
+            .and_then(Value::as_u64)
+            .map(|value| value as usize),
+        established_v6: bgp
+            .and_then(|bgp| bgp.get("numberEstablishedV6"))
+            .and_then(Value::as_u64)
+            .map(|value| value as usize),
+        not_established_v6: bgp
+            .and_then(|bgp| bgp.get("numberNotEstablishedV6"))
+            .and_then(Value::as_u64)
+            .map(|value| value as usize),
+        peers,
+        routes_v4: route_count("routesV4"),
+        routes_v6: route_count("routesV6"),
+        last_updated: string_at(status, "lastUpdated"),
+        age_secs: super::age_secs(&object),
     }
 }
 
@@ -410,11 +604,30 @@ fn installation_to_summary(object: DynamicObject) -> CalicoInstallation {
             .and_then(|pools| pools.first())
             .and_then(|pool| string_at(Some(pool), "encapsulation"))
     });
+    let conditions = object
+        .data
+        .get("status")
+        .and_then(|status| status.get("conditions"))
+        .and_then(Value::as_array)
+        .map(|conditions| {
+            conditions
+                .iter()
+                .map(|condition| CalicoInstallationCondition {
+                    condition_type: string_at(Some(condition), "type"),
+                    status: string_at(Some(condition), "status"),
+                    reason: string_at(Some(condition), "reason"),
+                    message: string_at(Some(condition), "message"),
+                    last_transition_time: string_at(Some(condition), "lastTransitionTime"),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     CalicoInstallation {
         name: object.name_any(),
         variant: string_at(spec, "variant"),
         bgp: string_at(network, "bgp"),
         encapsulation,
+        conditions,
     }
 }
 
@@ -1063,5 +1276,189 @@ mod tests {
         });
         assert_eq!(kube.calico_v3_status().await, CalicoV3Status::Available);
         server.await.unwrap();
+    }
+
+    #[test]
+    fn node_status_parses_bgp_agents_peers_and_routes() {
+        let status = calico_node_status_to_summary(dynamic(
+            None,
+            json!({
+                "metadata": { "name": "node-1" },
+                "spec": { "node": "node-1" },
+                "status": {
+                    "agent": {
+                        "birdV4": { "state": "Ready", "routerID": "10.0.0.1", "version": "2.0.12" },
+                        "birdV6": { "state": "Failed" }
+                    },
+                    "bgp": {
+                        "numberEstablishedV4": 2,
+                        "numberNotEstablishedV4": 1,
+                        "numberEstablishedV6": 1,
+                        "numberNotEstablishedV6": 0,
+                        "peersV4": [
+                            { "peerIP": "192.0.2.10", "state": "Established", "type": "Node" },
+                            { "peerIP": "192.0.2.11", "state": "Active", "since": "2026-01-01T00:00:00Z" }
+                        ],
+                        "peersV6": [
+                            { "peerIP": "fd00::2", "state": "Established" }
+                        ]
+                    },
+                    "routes": {
+                        "routesV4": [{ "destination": "10.0.0.0/24" }],
+                        "routesV6": []
+                    },
+                    "lastUpdated": "2026-01-01T00:00:00Z"
+                }
+            }),
+        ));
+        assert_eq!(status.node.as_deref(), Some("node-1"));
+        assert_eq!(
+            status
+                .bird_v4
+                .as_ref()
+                .and_then(|agent| agent.state.as_deref()),
+            Some("Ready")
+        );
+        assert_eq!(
+            status
+                .bird_v4
+                .as_ref()
+                .and_then(|agent| agent.router_id.as_deref()),
+            Some("10.0.0.1")
+        );
+        assert_eq!(
+            status
+                .bird_v6
+                .as_ref()
+                .and_then(|agent| agent.state.as_deref()),
+            Some("Failed")
+        );
+        assert_eq!(status.established_v4, Some(2));
+        assert_eq!(status.not_established_v4, Some(1));
+        assert_eq!(status.established_v6, Some(1));
+        assert_eq!(status.peers.len(), 3);
+        assert_eq!(status.peers[1].family, "IPv4");
+        assert_eq!(status.peers[1].state, "Active");
+        assert_eq!(
+            status.peers[1].since.as_deref(),
+            Some("2026-01-01T00:00:00Z")
+        );
+        assert_eq!(status.peers[2].family, "IPv6");
+        assert_eq!(status.routes_v4, 1);
+        assert_eq!(status.routes_v6, 0);
+    }
+
+    #[test]
+    fn installation_parses_status_conditions() {
+        let installation = installation_to_summary(dynamic(
+            None,
+            json!({
+                "metadata": { "name": "default" },
+                "spec": {
+                    "variant": "Calico",
+                    "calicoNetwork": { "bgp": "Enabled" }
+                },
+                "status": {
+                    "conditions": [
+                        {
+                            "type": "Available",
+                            "status": "True",
+                            "reason": "Ready",
+                            "message": "Calico is available",
+                            "lastTransitionTime": "2026-01-01T00:00:00Z"
+                        },
+                        {
+                            "type": "Degraded",
+                            "status": "False"
+                        }
+                    ]
+                }
+            }),
+        ));
+        assert_eq!(installation.conditions.len(), 2);
+        assert_eq!(
+            installation.conditions[0].condition_type.as_deref(),
+            Some("Available")
+        );
+        assert_eq!(installation.conditions[0].status.as_deref(), Some("True"));
+        assert_eq!(installation.conditions[0].reason.as_deref(), Some("Ready"));
+        assert_eq!(
+            installation.conditions[0].last_transition_time.as_deref(),
+            Some("2026-01-01T00:00:00Z")
+        );
+        assert_eq!(
+            installation.conditions[1].condition_type.as_deref(),
+            Some("Degraded")
+        );
+        assert_eq!(installation.conditions[1].status.as_deref(), Some("False"));
+        assert!(installation.conditions[1].message.is_none());
+    }
+
+    #[test]
+    fn pool_utilization_matches_blocks_and_flags_exhaustion() {
+        let snapshot = CalicoSnapshot {
+            pools: vec![
+                CalicoIpPool {
+                    name: "pool-a".into(),
+                    cidr: "10.244.0.0/16".into(),
+                    block_size: Some(26),
+                    nat_outgoing: Some(true),
+                    assignment_mode: None,
+                    allowed_uses: vec![],
+                    node_selector: None,
+                    encapsulation: None,
+                    disabled: false,
+                    age_secs: 10,
+                },
+                CalicoIpPool {
+                    name: "pool-b".into(),
+                    cidr: "10.245.0.0/16".into(),
+                    block_size: Some(26),
+                    nat_outgoing: Some(true),
+                    assignment_mode: None,
+                    allowed_uses: vec![],
+                    node_selector: None,
+                    encapsulation: None,
+                    disabled: false,
+                    age_secs: 10,
+                },
+            ],
+            ipam_blocks: vec![
+                CalicoIpamBlock {
+                    cidr: "10.244.0.0/26".into(),
+                    node: Some("node-1".into()),
+                    state: Some("confirmed".into()),
+                    allocated: 9,
+                    total: 10,
+                    age_secs: 10,
+                },
+                CalicoIpamBlock {
+                    cidr: "10.244.1.0/26".into(),
+                    node: Some("node-2".into()),
+                    state: Some("confirmed".into()),
+                    allocated: 1,
+                    total: 10,
+                    age_secs: 10,
+                },
+                CalicoIpamBlock {
+                    cidr: "10.245.0.0/26".into(),
+                    node: Some("node-1".into()),
+                    state: Some("confirmed".into()),
+                    allocated: 10,
+                    total: 10,
+                    age_secs: 10,
+                },
+            ],
+            ..Default::default()
+        };
+        let utilization = snapshot.pool_utilization();
+        assert_eq!(utilization.len(), 2);
+        assert_eq!(utilization[0].blocks, 2);
+        assert_eq!(utilization[0].allocated, 10);
+        assert_eq!(utilization[0].total, 20);
+        assert_eq!(utilization[0].percent(), 50.0);
+        assert!(!utilization[0].is_high());
+        assert!(utilization[1].is_full());
+        assert!(utilization[1].is_high());
     }
 }

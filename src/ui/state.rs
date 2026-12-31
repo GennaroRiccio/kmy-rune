@@ -34,7 +34,7 @@ use crate::{
         networking::{EndpointSummary, IngressBackend, IngressSummary},
         networkpolicies::NetworkPolicySummary,
         nodes::{NodeDetail, NodeSummary},
-        pods::{ContainerSummary, PodDetail, PodSummary},
+        pods::{ContainerState, ContainerSummary, PodDetail, PodPhase, PodSummary},
         resources::{
             ConfigMapSummary, CronJobSummary, DaemonSetSummary, JobSummary, SecretSummary,
             StatefulSetSummary,
@@ -46,6 +46,32 @@ use crate::{
 };
 
 use super::bridge::Update;
+
+/// Severity of a Calico diagnostic derived from the current snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CalicoDiagnosticSeverity {
+    Critical,
+    Warning,
+    Info,
+}
+
+impl CalicoDiagnosticSeverity {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Critical => "critical",
+            Self::Warning => "warning",
+            Self::Info => "info",
+        }
+    }
+}
+
+/// One actionable or informational Calico finding shown in the diagnostics panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CalicoDiagnostic {
+    pub severity: CalicoDiagnosticSeverity,
+    pub category: &'static str,
+    pub message: String,
+}
 
 /// Lines kept per log buffer; old lines drop so a noisy pod cannot grow memory forever.
 const LOG_LINE_LIMIT: usize = 5_000;
@@ -2224,6 +2250,280 @@ impl AppState {
             })
     }
 
+    /// Kubernetes events relevant to Calico components or resources.
+    pub fn calico_events(&self) -> impl Iterator<Item = &EventSummary> {
+        self.events.iter().filter(|event| {
+            matches!(
+                event.namespace.as_str(),
+                "calico-system" | "tigera-system" | "calico-apiserver"
+            ) || ["calico", "tigera", "felix", "typha"].iter().any(|needle| {
+                event.object.to_lowercase().contains(needle)
+                    || event.source.to_lowercase().contains(needle)
+            })
+        })
+    }
+
+    /// Diagnostics derived from the Calico snapshot, component pods and events.
+    pub fn calico_diagnostics(&self) -> Vec<CalicoDiagnostic> {
+        let Some(snapshot) = &self.calico else {
+            return Vec::new();
+        };
+        let mut diagnostics = Vec::new();
+        let mut push =
+            |severity: CalicoDiagnosticSeverity, category: &'static str, message: String| {
+                diagnostics.push(CalicoDiagnostic {
+                    severity,
+                    category,
+                    message,
+                });
+            };
+
+        // Component pod health, readiness, restarts and container states.
+        for pod in self.calico_component_pods() {
+            let unhealthy = !matches!(
+                pod.status,
+                PodPhase::Running | PodPhase::Completed | PodPhase::Succeeded
+            );
+            if unhealthy {
+                let severity = match pod.status {
+                    PodPhase::CrashLoopBackOff
+                    | PodPhase::ImagePullBackOff
+                    | PodPhase::Failed
+                    | PodPhase::Error => CalicoDiagnosticSeverity::Critical,
+                    _ => CalicoDiagnosticSeverity::Warning,
+                };
+                push(
+                    severity,
+                    "Pod",
+                    format!(
+                        "Pod {}/{} is {} (ready {})",
+                        pod.namespace, pod.name, pod.status, pod.ready
+                    ),
+                );
+            } else if let Some((ready, total)) = pod.ready.split_once('/')
+                && let (Ok(ready), Ok(total)) =
+                    (ready.trim().parse::<u32>(), total.trim().parse::<u32>())
+                && total > 0
+                && ready < total
+            {
+                push(
+                    CalicoDiagnosticSeverity::Warning,
+                    "Pod",
+                    format!(
+                        "Pod {}/{} is only {}/{} ready",
+                        pod.namespace, pod.name, ready, total
+                    ),
+                );
+            }
+            if pod.restarts > 0 {
+                push(
+                    CalicoDiagnosticSeverity::Warning,
+                    "Pod",
+                    format!(
+                        "Pod {}/{} has {} restart(s)",
+                        pod.namespace, pod.name, pod.restarts
+                    ),
+                );
+            }
+            for container in pod.containers.iter().chain(pod.init_containers.iter()) {
+                match &container.state {
+                    ContainerState::Waiting { reason } => {
+                        let reason = reason.as_deref().unwrap_or("Waiting");
+                        let severity = if matches!(
+                            reason,
+                            "CrashLoopBackOff"
+                                | "ImagePullBackOff"
+                                | "ErrImagePull"
+                                | "CreateContainerConfigError"
+                        ) {
+                            CalicoDiagnosticSeverity::Critical
+                        } else {
+                            CalicoDiagnosticSeverity::Warning
+                        };
+                        push(
+                            severity,
+                            "Pod",
+                            format!(
+                                "Container {}/{}/{} is waiting: {reason}",
+                                pod.namespace, pod.name, container.name
+                            ),
+                        );
+                    }
+                    ContainerState::Terminated {
+                        exit_code, reason, ..
+                    } if *exit_code != 0 => {
+                        let reason = reason
+                            .as_deref()
+                            .map(|reason| format!(" ({reason})"))
+                            .unwrap_or_default();
+                        push(
+                            CalicoDiagnosticSeverity::Critical,
+                            "Pod",
+                            format!(
+                                "Container {}/{}/{} terminated with exit code {exit_code}{reason}",
+                                pod.namespace, pod.name, container.name
+                            ),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Operator Installation conditions.
+        if let Some(installation) = &snapshot.installation {
+            for condition in &installation.conditions {
+                let condition_type = condition.condition_type.as_deref().unwrap_or("Condition");
+                let status = condition.status.as_deref().unwrap_or("Unknown");
+                let reason = condition
+                    .reason
+                    .as_deref()
+                    .map(|reason| format!(" ({reason})"))
+                    .unwrap_or_default();
+                let message = condition
+                    .message
+                    .as_deref()
+                    .map(|message| format!(": {message}"))
+                    .unwrap_or_default();
+                let severity = match (condition_type, status) {
+                    ("Degraded", "True") => Some(CalicoDiagnosticSeverity::Critical),
+                    ("Available", status) if status != "True" => {
+                        Some(CalicoDiagnosticSeverity::Warning)
+                    }
+                    ("Degraded", status) if status != "False" => {
+                        Some(CalicoDiagnosticSeverity::Warning)
+                    }
+                    ("Progressing", "True") => Some(CalicoDiagnosticSeverity::Info),
+                    ("Available", _) | ("Degraded", _) | ("Progressing", _) => None,
+                    (_, "False") | (_, "True") => None,
+                    _ => Some(CalicoDiagnosticSeverity::Info),
+                };
+                if let Some(severity) = severity {
+                    push(
+                        severity,
+                        "Condition",
+                        format!(
+                            "Installation condition {condition_type}={status}{reason}{message}"
+                        ),
+                    );
+                }
+            }
+        }
+
+        // IPAM utilization and exhausted blocks.
+        for utilization in snapshot.pool_utilization() {
+            if utilization.is_full() {
+                push(
+                    CalicoDiagnosticSeverity::Critical,
+                    "IPAM",
+                    format!(
+                        "IP pool {} is fully allocated ({}/{})",
+                        utilization.pool, utilization.allocated, utilization.total
+                    ),
+                );
+            } else if utilization.is_high() {
+                push(
+                    CalicoDiagnosticSeverity::Warning,
+                    "IPAM",
+                    format!(
+                        "IP pool {} is at {:.0}% allocation ({}/{})",
+                        utilization.pool,
+                        utilization.percent(),
+                        utilization.allocated,
+                        utilization.total
+                    ),
+                );
+            }
+        }
+        let full_blocks = snapshot
+            .ipam_blocks
+            .iter()
+            .filter(|block| block.total > 0 && block.allocated >= block.total)
+            .count();
+        if full_blocks > 0 {
+            push(
+                CalicoDiagnosticSeverity::Warning,
+                "IPAM",
+                format!("{full_blocks} IPAM block(s) are fully allocated"),
+            );
+        }
+
+        // BGP session status reported by CalicoNodeStatus.
+        if !snapshot.node_status_available {
+            push(
+                CalicoDiagnosticSeverity::Info,
+                "BGP",
+                "CalicoNodeStatus CRD is not available; BGP session status was not collected."
+                    .into(),
+            );
+        } else if snapshot.node_statuses.is_empty() {
+            if snapshot.bgp_peers.is_empty() {
+                push(
+                    CalicoDiagnosticSeverity::Info,
+                    "BGP",
+                    "No CalicoNodeStatus objects found; BGP session status is not reported.".into(),
+                );
+            } else {
+                push(
+                    CalicoDiagnosticSeverity::Warning,
+                    "BGP",
+                    "No CalicoNodeStatus objects found; BGP session status is not reported.".into(),
+                );
+            }
+        }
+        for node in &snapshot.node_statuses {
+            let label = node.node.as_deref().unwrap_or(&node.name);
+            let mut flagged = false;
+            for peer in &node.peers {
+                if !peer.state.eq_ignore_ascii_case("Established") {
+                    flagged = true;
+                    push(
+                        CalicoDiagnosticSeverity::Warning,
+                        "BGP",
+                        format!(
+                            "BGP peer {} ({}) on node {label} is {}",
+                            peer.peer_ip, peer.family, peer.state
+                        ),
+                    );
+                }
+            }
+            let not_established =
+                node.not_established_v4.unwrap_or(0) + node.not_established_v6.unwrap_or(0);
+            if not_established > 0 && !flagged {
+                push(
+                    CalicoDiagnosticSeverity::Warning,
+                    "BGP",
+                    format!(
+                        "Node {label} reports {not_established} BGP session(s) not established"
+                    ),
+                );
+            }
+        }
+
+        // Recent Calico warning events.
+        for event in self
+            .calico_events()
+            .filter(|event| event.event_type == EventType::Warning)
+            .take(5)
+        {
+            push(
+                CalicoDiagnosticSeverity::Warning,
+                "Event",
+                format!(
+                    "Calico warning event {} on {}: {}",
+                    event.reason, event.object, event.message
+                ),
+            );
+        }
+
+        diagnostics.sort_by_key(|diagnostic| match diagnostic.severity {
+            CalicoDiagnosticSeverity::Critical => 0,
+            CalicoDiagnosticSeverity::Warning => 1,
+            CalicoDiagnosticSeverity::Info => 2,
+        });
+        diagnostics
+    }
+
     /// The NetworkPolicy open in the detail panel.
     pub fn selected_network_policy_summary(&self) -> Option<&NetworkPolicySummary> {
         let (ns, name) = self.selected_network_policy.as_ref()?;
@@ -3946,6 +4246,13 @@ mod tests {
                 variant: Some("Calico".into()),
                 bgp: Some("Disabled".into()),
                 encapsulation: None,
+                conditions: vec![crate::kube_client::calico::CalicoInstallationCondition {
+                    condition_type: Some("Available".into()),
+                    status: Some("True".into()),
+                    reason: Some("Ready".into()),
+                    message: Some("Calico is available".into()),
+                    last_transition_time: None,
+                }],
             }),
             pools: vec![CalicoIpPool {
                 name: "default-ipv4-ippool".into(),
@@ -4020,6 +4327,32 @@ mod tests {
                 age_secs: 120,
             }],
             v3: crate::kube_client::calico::CalicoV3Status::Available,
+            node_status_available: true,
+            node_statuses: vec![crate::kube_client::calico::CalicoNodeStatus {
+                name: "node-1".into(),
+                node: Some("node-1".into()),
+                bird_v4: Some(crate::kube_client::calico::CalicoBgpAgent {
+                    state: Some("Ready".into()),
+                    router_id: Some("10.0.0.1".into()),
+                    version: Some("2.0.12".into()),
+                }),
+                bird_v6: None,
+                established_v4: Some(1),
+                not_established_v4: Some(0),
+                established_v6: Some(0),
+                not_established_v6: Some(0),
+                peers: vec![crate::kube_client::calico::CalicoBgpPeerStatus {
+                    family: "IPv4".into(),
+                    peer_ip: "192.0.2.10".into(),
+                    state: "Established".into(),
+                    since: None,
+                    peer_type: Some("Node".into()),
+                }],
+                routes_v4: 2,
+                routes_v6: 0,
+                last_updated: Some("2026-01-01T00:00:00Z".into()),
+                age_secs: 120,
+            }],
         }
     }
 
@@ -4437,6 +4770,199 @@ mod tests {
                 .unwrap()
                 .contains("overlaps existing pool default-ipv4-ippool")
         );
+    }
+
+    #[test]
+    fn calico_diagnostics_flag_pod_ipam_bgp_and_event_issues() {
+        let mut state = test_state();
+        let mut snapshot = calico_snapshot();
+        snapshot.ipam_blocks[0].allocated = 16;
+        snapshot.ipam_blocks[0].total = 16;
+        snapshot.node_statuses[0]
+            .peers
+            .push(crate::kube_client::calico::CalicoBgpPeerStatus {
+                family: "IPv4".into(),
+                peer_ip: "192.0.2.11".into(),
+                state: "Active".into(),
+                since: Some("2026-01-01T00:00:00Z".into()),
+                peer_type: Some("Node".into()),
+            });
+        state.apply(Update::Calico(Some(snapshot)));
+        let mut bad_pod = pod("calico-node-bad", "calico-system");
+        bad_pod.status = PodPhase::CrashLoopBackOff;
+        bad_pod.ready = "0/2".into();
+        bad_pod.restarts = 4;
+        bad_pod.containers = vec![ContainerSummary {
+            name: "calico-node".into(),
+            image: "calico/node:v3".into(),
+            ready: false,
+            restarts: 4,
+            state: ContainerState::Waiting {
+                reason: Some("CrashLoopBackOff".into()),
+            },
+            cpu_request: None,
+            memory_request: None,
+            cpu_limit: None,
+            memory_limit: None,
+        }];
+        state.pods = vec![bad_pod, pod("web-0", "prod")];
+        state.events = vec![
+            EventSummary {
+                name: "ev-calico".into(),
+                namespace: "calico-system".into(),
+                event_type: EventType::Warning,
+                reason: "BackOff".into(),
+                object: "Pod/calico-node-bad".into(),
+                object_uid: None,
+                message: "Back-off restarting failed container".into(),
+                source: "calico-node".into(),
+                count: 3,
+                age_secs: 5,
+            },
+            EventSummary {
+                name: "ev-other".into(),
+                namespace: "prod".into(),
+                event_type: EventType::Normal,
+                reason: "Scheduled".into(),
+                object: "Pod/web-0".into(),
+                object_uid: None,
+                message: "Assigned".into(),
+                source: "scheduler".into(),
+                count: 1,
+                age_secs: 10,
+            },
+        ];
+        assert_eq!(state.calico_events().count(), 1);
+        let diagnostics = state.calico_diagnostics();
+        let messages: Vec<&str> = diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect();
+        for expected in [
+            "Pod calico-system/calico-node-bad is CrashLoopBackOff (ready 0/2)",
+            "Pod calico-system/calico-node-bad has 4 restart(s)",
+            "Container calico-system/calico-node-bad/calico-node is waiting: CrashLoopBackOff",
+            "IP pool default-ipv4-ippool is fully allocated (16/16)",
+            "1 IPAM block(s) are fully allocated",
+            "BGP peer 192.0.2.11 (IPv4) on node node-1 is Active",
+            "Calico warning event BackOff on Pod/calico-node-bad: Back-off restarting failed container",
+        ] {
+            assert!(
+                messages.contains(&expected),
+                "missing {expected:?} in {messages:?}"
+            );
+        }
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.severity == CalicoDiagnosticSeverity::Critical
+                && diagnostic.message.contains("CrashLoopBackOff")
+        }));
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.severity == CalicoDiagnosticSeverity::Warning && diagnostic.category == "BGP"
+        }));
+
+        let mut degraded = calico_snapshot();
+        degraded.installation.as_mut().unwrap().conditions = vec![
+            crate::kube_client::calico::CalicoInstallationCondition {
+                condition_type: Some("Degraded".into()),
+                status: Some("True".into()),
+                reason: Some("ComponentsNotReady".into()),
+                message: Some("calico-node is not ready".into()),
+                last_transition_time: None,
+            },
+            crate::kube_client::calico::CalicoInstallationCondition {
+                condition_type: Some("Available".into()),
+                status: Some("False".into()),
+                reason: None,
+                message: None,
+                last_transition_time: None,
+            },
+        ];
+        state.apply(Update::Calico(Some(degraded)));
+        state.pods.clear();
+        state.events.clear();
+        let diagnostics = state.calico_diagnostics();
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.severity == CalicoDiagnosticSeverity::Critical
+                && diagnostic.category == "Condition"
+                && diagnostic
+                    .message
+                    .contains("Degraded=True (ComponentsNotReady): calico-node is not ready")
+        }));
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.severity == CalicoDiagnosticSeverity::Warning
+                && diagnostic.message.contains("Available=False")
+        }));
+
+        let mut without_status = calico_snapshot();
+        without_status.node_status_available = false;
+        without_status.node_statuses.clear();
+        state.apply(Update::Calico(Some(without_status)));
+        state.pods.clear();
+        state.events.clear();
+        let diagnostics = state.calico_diagnostics();
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.severity == CalicoDiagnosticSeverity::Info
+                && diagnostic
+                    .message
+                    .contains("CalicoNodeStatus CRD is not available")
+        }));
+    }
+
+    #[test]
+    fn calico_view_shows_diagnostics_bgp_status_utilization_and_events() {
+        let mut state = test_state();
+        state.pods = vec![pod("calico-node-abc", "calico-system")];
+        state.events = vec![EventSummary {
+            name: "ev-calico".into(),
+            namespace: "calico-system".into(),
+            event_type: EventType::Warning,
+            reason: "BackOff".into(),
+            object: "Pod/calico-node-abc".into(),
+            object_uid: None,
+            message: "Back-off restarting failed container".into(),
+            source: "calico-node".into(),
+            count: 2,
+            age_secs: 5,
+        }];
+        state.apply(Update::Calico(Some(calico_snapshot())));
+        state.active_tab = NavTab::Calico;
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::ui::views::root_view,
+            (1400.0, 1800.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.3);
+
+        for key in [
+            "calico-diagnostics",
+            "calico-node-status-node-1",
+            "calico-bgp-status-peer-node-1-IPv4-192.0.2.10",
+            "calico-pool-util-default-ipv4-ippool",
+            "calico-event-calico-system/ev-calico",
+        ] {
+            assert!(rt.find(key).is_some(), "missing {key}");
+        }
+        let texts: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter_map(|element| element.text)
+            .collect();
+        for expected in [
+            "Diagnostics",
+            "BGP session status",
+            "Reported BGP peers",
+            "IPAM pool utilization",
+            "Calico events",
+            "Available=True",
+            "Back-off restarting failed container",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing {expected:?} in {texts:?}"
+            );
+        }
     }
 
     fn cmap(name: &str, ns: &str, keys: &[&str]) -> ConfigMapSummary {
