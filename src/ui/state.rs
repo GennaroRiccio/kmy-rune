@@ -23,7 +23,7 @@ use crate::{
             CalicoBgpConfig, CalicoBgpPeer, CalicoInstallation, CalicoIpPool, CalicoIpamBlock,
             CalicoPolicy, CalicoResourceSummary, CalicoSnapshot,
         },
-        cilium::CiliumSnapshot,
+        cilium::{CiliumPolicySummary, CiliumSnapshot},
         deployments::{DeploymentDetail, DeploymentSummary},
         events::{EventSummary, EventType},
         gateway::{GatewaySummary, HttpRouteSummary},
@@ -289,6 +289,7 @@ pub struct AppState {
 
     // --- Cilium (optional; None when the CRDs are absent) ---
     pub cilium: Option<CiliumSnapshot>,
+    pub selected_cilium_policy: Option<String>,
 
     // --- detail panel ---
     pub selected_pod: Option<String>,
@@ -827,6 +828,7 @@ impl AppState {
             calico: None,
             selected_calico_policy: None,
             cilium: None,
+            selected_cilium_policy: None,
             pvs: Vec::new(),
             pvcs: Vec::new(),
             events: Vec::new(),
@@ -1085,6 +1087,9 @@ impl AppState {
             Update::Cilium(snapshot) => {
                 let supported = snapshot.is_some();
                 self.cilium = snapshot;
+                if self.selected_cilium_policy_summary().is_none() {
+                    self.selected_cilium_policy = None;
+                }
                 if !supported && self.active_tab.needs_cilium() {
                     self.active_tab = NavTab::Overview;
                 }
@@ -2083,6 +2088,44 @@ impl AppState {
                     Some("cilium" | "cilium-operator" | "cilium-envoy" | "hubble-relay")
                 )
         })
+    }
+
+    pub fn selected_cilium_policy_summary(&self) -> Option<&CiliumPolicySummary> {
+        let id = self.selected_cilium_policy.as_deref()?;
+        self.cilium.as_ref()?.policies.iter().find(|p| p.id() == id)
+    }
+
+    pub fn filtered_cilium_policies(&self) -> impl Iterator<Item = &CiliumPolicySummary> {
+        let q = self.search_query.trim().to_lowercase();
+        let ns = self.selected_namespace.as_deref();
+        self.cilium
+            .iter()
+            .flat_map(|c| &c.policies)
+            .filter(move |p| {
+                if let (Some(filter), Some(scope)) = (ns, p.namespace.as_deref())
+                    && filter != scope
+                {
+                    return false;
+                }
+                let matches = |s: &str| s.to_lowercase().contains(&q);
+                q.is_empty()
+                    || matches(&p.name)
+                    || matches(&p.kind)
+                    || matches(p.namespace.as_deref().unwrap_or("cluster"))
+                    || p.specs.iter().any(|spec| {
+                        spec.endpoint_selector.as_deref().is_some_and(matches)
+                            || spec.node_selector.as_deref().is_some_and(matches)
+                            || spec.description.as_deref().is_some_and(matches)
+                            || [("ingress", &spec.ingress), ("egress", &spec.egress)]
+                                .iter()
+                                .any(|(name, d)| {
+                                    (!d.allow.is_empty() && matches(name))
+                                        || (!d.deny.is_empty() && matches(&format!("{name}Deny")))
+                                        || (d.default_deny() && matches("default-deny"))
+                                        || d.allow.iter().chain(&d.deny).any(|rule| matches(rule))
+                                })
+                    })
+            })
     }
 
     /// Filter Calico policies by namespace and search query.
@@ -5886,17 +5929,19 @@ mod tests {
                 age_secs: 60,
             }],
             identity_count: 1,
-            policies: vec![crate::kube_client::cilium::CiliumPolicySummary {
-                kind: "CiliumNetworkPolicy".into(),
-                namespace: Some("prod".into()),
-                name: "allow-dns".into(),
-                selector: Some("app=web".into()),
-                ingress: 1,
-                egress: 0,
-                ingress_deny: 0,
-                egress_deny: 1,
-                age_secs: 90,
-            }],
+            policies: vec![crate::kube_client::cilium::cilium_policy_to_summary(
+                "CiliumNetworkPolicy",
+                serde_json::from_value(serde_json::json!({
+                    "apiVersion":"cilium.io/v2", "kind":"CiliumNetworkPolicy",
+                    "metadata":{"namespace":"prod","name":"allow-dns"},
+                    "spec":{"endpointSelector":{"matchLabels":{"app":"web"}},
+                        "ingress":[{}],
+                        "egress":[{"toPorts":[{"ports":[{"port":"53"}],
+                            "rules":{"dns":[{"matchPattern":"*.example.org"}]}}]}],
+                        "egressDeny":[{"toEntities":["world"]}]}
+                }))
+                .unwrap(),
+            )],
             cidr_groups: vec![crate::kube_client::cilium::CiliumCidrGroupSummary {
                 name: "partners".into(),
                 cidrs: vec!["10.0.0.0/24".into()],
@@ -5932,6 +5977,93 @@ mod tests {
             ],
             access_warnings: Vec::new(),
         }
+    }
+
+    #[test]
+    fn cilium_filter_keeps_cluster_policies_and_refresh_invalidates_selection() {
+        let mut state = test_state();
+        let mut snapshot = cilium_snapshot();
+        let mut cluster = snapshot.policies[0].clone();
+        cluster.kind = "CiliumClusterwideNetworkPolicy".into();
+        cluster.namespace = None;
+        let id = cluster.id();
+        snapshot.policies.push(cluster);
+        state.apply(Update::Cilium(Some(snapshot.clone())));
+        state.selected_namespace = Some("dev".into());
+        for query in ["APP=web", "*.EXAMPLE.org", "world", "53/ANY", "egressDeny"] {
+            state.search_query = query.into();
+            assert_eq!(
+                state
+                    .filtered_cilium_policies()
+                    .map(|p| p.id())
+                    .collect::<Vec<_>>(),
+                std::slice::from_ref(&id)
+            );
+        }
+        state.selected_cilium_policy = Some(id);
+        state.apply(Update::Cilium(Some(snapshot)));
+        assert!(state.selected_cilium_policy_summary().is_some());
+        state.apply(Update::Cilium(Some(cilium_snapshot())));
+        assert!(state.selected_cilium_policy.is_none());
+    }
+
+    #[test]
+    fn cilium_explorer_opens_closes_and_filters_rules() {
+        let mut state = test_state();
+        state.apply(Update::Cilium(Some(cilium_snapshot())));
+        state.active_tab = NavTab::Cilium;
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::ui::views::root_view,
+            (1500.0, 2400.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.3);
+        for key in [
+            "cilium-policy-CiliumNetworkPolicy-prod/allow-dns",
+            "cilium-policy-close",
+        ] {
+            let (x, y) = rt.find(key).unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.0);
+            rt.frame(0.3);
+            if key != "cilium-policy-close" {
+                for expected in [
+                    "endpointSelector: app=web",
+                    "ingress · default-deny: on",
+                    "L7 DNS",
+                    "egressDeny[0]",
+                    "override all allows",
+                ] {
+                    assert!(
+                        rt.elements()
+                            .iter()
+                            .any(|e| e.text.as_ref().is_some_and(|s| s.contains(expected))),
+                        "missing {expected}"
+                    );
+                }
+            }
+        }
+        assert!(rt.state.selected_cilium_policy.is_none());
+        let mut state = test_state();
+        state.apply(Update::Cilium(Some(cilium_snapshot())));
+        state.active_tab = NavTab::Cilium;
+        state.search_query = "no-such-policy".into();
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::ui::views::root_view,
+            (1500.0, 2400.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.3);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("No Cilium policies match the current filter."))
+        );
     }
 
     #[test]

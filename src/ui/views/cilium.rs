@@ -8,7 +8,9 @@ use crate::kube_client::cilium::{
     CiliumCidrGroupSummary, CiliumEndpointSummary, CiliumL2AnnouncementSummary, CiliumNodeSummary,
     CiliumPolicySummary, CiliumPoolSummary,
 };
-use crate::ui::components::{age, card, cell, cell_muted, pill, section_title, table_header};
+use crate::ui::components::{
+    age, button, card, cell, cell_muted, pill, section_title, table_header,
+};
 use crate::ui::state::AppState;
 use crate::ui::theme;
 
@@ -340,9 +342,9 @@ fn policies_section(s: &AppState, t: &tok::Theme) -> El {
         .as_ref()
         .map(|c| c.policies.as_slice())
         .unwrap_or(&[]);
-    let rows: Vec<El> = policies
-        .iter()
-        .map(|policy| policy_row(policy, t))
+    let rows: Vec<El> = s
+        .filtered_cilium_policies()
+        .map(|policy| policy_row(policy, s, t))
         .collect();
     col()
         .w_full()
@@ -350,8 +352,8 @@ fn policies_section(s: &AppState, t: &tok::Theme) -> El {
         .child(section_heading(
             "Policies",
             rows.len(),
-            rows.len(),
-            "CiliumNetworkPolicy and CiliumClusterwideNetworkPolicy",
+            policies.len(),
+            "Select a policy to inspect rules · Cluster policies remain visible across namespaces",
             t,
         ))
         .child(table_header(
@@ -368,29 +370,37 @@ fn policies_section(s: &AppState, t: &tok::Theme) -> El {
             t,
         ))
         .child(if rows.is_empty() {
-            empty_line("No Cilium policies found.", t)
+            empty_line(
+                if policies.is_empty() {
+                    "No Cilium policies in the current snapshot."
+                } else {
+                    "No Cilium policies match the current filter."
+                },
+                t,
+            )
         } else {
             stacked(rows)
         })
 }
 
-fn policy_row(policy: &CiliumPolicySummary, t: &tok::Theme) -> El {
-    let key = format!(
-        "cilium-policy-{}-{}",
-        policy.kind,
-        policy
-            .namespace
-            .as_ref()
-            .map(|ns| format!("{ns}/{}", policy.name))
-            .unwrap_or_else(|| policy.name.clone())
-    );
-    row()
+fn policy_row(policy: &CiliumPolicySummary, s: &AppState, t: &tok::Theme) -> El {
+    let id = policy.id();
+    let selected = s.selected_cilium_policy.as_ref() == Some(&id);
+    let line = row()
         .w_full()
         .gap(tok::space::S3)
         .px(tok::space::S3)
         .py(6.0)
         .items_center()
-        .key(key)
+        .key(format!("cilium-policy-{id}"))
+        .fill(if selected {
+            t.control_track
+        } else {
+            rune::Color::TRANSPARENT
+        })
+        .hover_fill(t.hover)
+        .focusable(true)
+        .on_press(move |st: &mut AppState| st.selected_cilium_policy = Some(id.clone()))
         .child(cell(&policy.kind, 220.0, t))
         .child(cell_muted(
             policy.namespace.as_deref().unwrap_or("cluster"),
@@ -410,7 +420,100 @@ fn policy_row(policy: &CiliumPolicySummary, t: &tok::Theme) -> El {
             100.0,
             t,
         ))
-        .child(cell_muted(age(policy.age_secs), 55.0, t))
+        .child(cell_muted(age(policy.age_secs), 55.0, t));
+    if selected {
+        col().w_full().child(line).child(policy_detail(policy, t))
+    } else {
+        line
+    }
+}
+
+fn policy_detail(policy: &CiliumPolicySummary, t: &tok::Theme) -> El {
+    let note = |message: String, color| {
+        text(message)
+            .w_full()
+            .wrap_anywhere()
+            .font(type_::LABEL)
+            .color(color)
+    };
+    let scope = policy
+        .namespace
+        .as_ref()
+        .map(|ns| format!("namespace {ns}"))
+        .unwrap_or_else(|| "cluster".into());
+    let mut panel = card(t).w_full().key("cilium-policy-detail").gap(tok::space::S2)
+        .child(row().w_full().items_center()
+            .child(text(format!("{} · {} · {scope}",policy.kind,policy.name)).grow(1.0).min_w(0.0).wrap_anywhere().font(type_::BODY).color(t.text))
+            .child(button("Close",t).key("cilium-policy-close").on_press(|st: &mut AppState| st.selected_cilium_policy = None)))
+        .child(note("Default-deny requires explicit allows for selected targets. Other policies and agent enforcement settings also affect traffic.".into(),t.text_secondary));
+    if policy.ingress_deny + policy.egress_deny > 0 {
+        panel = panel.child(note(
+            "Matching deny rules override all allows, including Kubernetes NetworkPolicy.".into(),
+            theme::warn(),
+        ));
+    }
+    if policy.specs.is_empty() {
+        return panel.child(empty_line("No policy specifications available.", t));
+    }
+    for (i, spec) in policy.specs.iter().enumerate() {
+        if policy.specs.len() > 1 {
+            panel = panel.child(note(format!("Spec {}", i + 1), t.text));
+        }
+        if let Some(description) = &spec.description {
+            panel = panel.child(note(description.clone(), t.text_secondary));
+        }
+        let target = match (&spec.endpoint_selector, &spec.node_selector) {
+            (Some(selector), _) => format!("endpointSelector: {selector} · {scope}"),
+            (_, Some(selector)) => format!("nodeSelector: {selector}"),
+            _ => "Missing target selector".into(),
+        };
+        panel = panel.child(note(target, t.text));
+        if spec.has_fqdns {
+            panel = panel.child(note(
+                "toFQDNs requires allowed DNS queries visible to the Cilium DNS proxy.".into(),
+                theme::warn(),
+            ));
+        }
+        if spec.has_l7 {
+            panel = panel.child(note(
+                "L7 filters can reject requests even with default-deny disabled.".into(),
+                theme::warn(),
+            ));
+        }
+        for (name, d) in [("ingress", &spec.ingress), ("egress", &spec.egress)] {
+            let mode = if d.default_deny() { "on" } else { "off" };
+            let source = if d.enable_default_deny.is_some() {
+                "enableDefaultDeny"
+            } else {
+                "inferred from rules"
+            };
+            panel = panel.child(note(
+                format!("{name} · default-deny: {mode} ({source})"),
+                t.text,
+            ));
+            for (label, rules) in [
+                (name.to_owned(), &d.allow),
+                (format!("{name}Deny"), &d.deny),
+            ] {
+                if rules.is_empty() {
+                    panel = panel.child(note(
+                        format!("{label}: empty or omitted · no rules"),
+                        t.text_secondary,
+                    ));
+                }
+                for (index, rule) in rules.iter().enumerate() {
+                    panel = panel.child(
+                        text(format!("{label}[{index}]  {rule}"))
+                            .font(type_::MONO_CAPTION)
+                            .color(t.text)
+                            .w_full()
+                            .wrap_anywhere(),
+                    );
+                }
+            }
+        }
+    }
+    panel
 }
 
 fn cidr_groups_section(s: &AppState, t: &tok::Theme) -> El {

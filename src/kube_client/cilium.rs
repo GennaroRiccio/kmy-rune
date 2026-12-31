@@ -67,7 +67,44 @@ pub struct CiliumPolicySummary {
     pub egress: usize,
     pub ingress_deny: usize,
     pub egress_deny: usize,
+    #[serde(default)]
+    pub specs: Vec<CiliumPolicySpec>,
     pub age_secs: i64,
+}
+
+impl CiliumPolicySummary {
+    pub fn id(&self) -> String {
+        match &self.namespace {
+            Some(ns) => format!("{}-{ns}/{}", self.kind, self.name),
+            None => format!("{}-{}", self.kind, self.name),
+        }
+    }
+}
+
+/// Keep each target and its enforcement settings together, including in `specs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CiliumPolicySpec {
+    pub endpoint_selector: Option<String>,
+    pub node_selector: Option<String>,
+    pub description: Option<String>,
+    pub ingress: CiliumDirection,
+    pub egress: CiliumDirection,
+    pub has_fqdns: bool,
+    pub has_l7: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CiliumDirection {
+    pub allow: Vec<String>,
+    pub deny: Vec<String>,
+    pub enable_default_deny: Option<bool>,
+}
+
+impl CiliumDirection {
+    pub fn default_deny(&self) -> bool {
+        self.enable_default_deny
+            .unwrap_or(!self.allow.is_empty() || !self.deny.is_empty())
+    }
 }
 
 /// One `CiliumCIDRGroup`.
@@ -456,28 +493,216 @@ fn cilium_endpoint_to_summary(object: DynamicObject) -> CiliumEndpointSummary {
     }
 }
 
-fn cilium_policy_to_summary(kind: &str, object: DynamicObject) -> CiliumPolicySummary {
-    let spec = object.data.get("spec");
-    let count = |key: &str| {
-        spec.and_then(|spec| spec.get(key))
-            .and_then(Value::as_array)
-            .map_or(0, Vec::len)
+pub(crate) fn cilium_policy_to_summary(kind: &str, object: DynamicObject) -> CiliumPolicySummary {
+    let specs: Vec<_> = object
+        .data
+        .get("spec")
+        .into_iter()
+        .chain(items(&object.data, "specs"))
+        .filter(|s| s.is_object())
+        .map(policy_spec)
+        .collect();
+    let selector = match specs.as_slice() {
+        [] => None,
+        [spec] => spec.endpoint_selector.clone().or_else(|| {
+            spec.node_selector
+                .as_ref()
+                .map(|s| format!("nodeSelector: {s}"))
+        }),
+        many => Some(format!("{} specs", many.len())),
     };
     CiliumPolicySummary {
         kind: kind.into(),
         namespace: object.namespace(),
         name: object.name_any(),
-        selector: selector_string(spec.and_then(|spec| spec.get("endpointSelector"))),
-        ingress: count("ingress"),
-        egress: count("egress"),
-        ingress_deny: count("ingressDeny"),
-        egress_deny: count("egressDeny"),
+        selector,
+        ingress: specs.iter().map(|s| s.ingress.allow.len()).sum(),
+        egress: specs.iter().map(|s| s.egress.allow.len()).sum(),
+        ingress_deny: specs.iter().map(|s| s.ingress.deny.len()).sum(),
+        egress_deny: specs.iter().map(|s| s.egress.deny.len()).sum(),
+        specs,
         age_secs: super::age_secs(&object),
     }
 }
 
-fn selector_string(selector: Option<&Value>) -> Option<String> {
-    let selector = selector?;
+fn items<'a>(object: &'a Value, key: &str) -> &'a [Value] {
+    object
+        .get(key)
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
+fn policy_spec(spec: &Value) -> CiliumPolicySpec {
+    let direction = |key: &str, deny: &str| CiliumDirection {
+        allow: items(spec, key).iter().map(rule_text).collect(),
+        deny: items(spec, deny).iter().map(rule_text).collect(),
+        enable_default_deny: spec["enableDefaultDeny"][key].as_bool(),
+    };
+    let egress = items(spec, "egress");
+    CiliumPolicySpec {
+        endpoint_selector: selector_string(spec.get("endpointSelector"), "endpoints"),
+        node_selector: selector_string(spec.get("nodeSelector"), "nodes"),
+        description: str_at(Some(spec), "description"),
+        ingress: direction("ingress", "ingressDeny"),
+        egress: direction("egress", "egressDeny"),
+        has_fqdns: egress.iter().any(|r| !items(r, "toFQDNs").is_empty()),
+        has_l7: items(spec, "ingress")
+            .iter()
+            .chain(egress)
+            .flat_map(|r| items(r, "toPorts"))
+            .any(|p| {
+                ["http", "dns"]
+                    .iter()
+                    .any(|k| !items(&p["rules"], k).is_empty())
+            }),
+    }
+}
+
+fn rule_text(rule: &Value) -> String {
+    let Some(fields) = rule.as_object() else {
+        return "Invalid rule".into();
+    };
+    if fields.is_empty() {
+        return "{} · empty entry; counts toward default-deny, matches no peers".into();
+    }
+    let mut parts = Vec::new();
+    if fields.len() == 1 && !items(rule, "toPorts").is_empty() {
+        parts.push("L3 all peers".into());
+    }
+    for (key, value) in fields {
+        if matches!(key.as_str(), "fromEndpoints" | "toEndpoints")
+            && value.as_array().is_some_and(Vec::is_empty)
+        {
+            parts.push(format!("L3 {key}: [] (no endpoints)"));
+            continue;
+        }
+        if key == "authentication" {
+            parts.push(format!("authentication: {}", match_fields(value)));
+            continue;
+        }
+        if key == "icmps" && !items(rule, key).is_empty() {
+            for icmp in items(rule, key) {
+                for field in items(icmp, "fields") {
+                    parts.push(format!("ICMP {}", match_fields(field)));
+                }
+            }
+            continue;
+        }
+        if key == "toPorts" && !items(rule, key).is_empty() {
+            parts.extend(items(rule, key).iter().map(port_group));
+            continue;
+        }
+        let Some(entries) = value.as_array().filter(|a| !a.is_empty()) else {
+            parts.push(format!("{key}: {value}"));
+            continue;
+        };
+        let peers = entries
+            .iter()
+            .map(|v| {
+                match key.as_str() {
+                    "fromEndpoints" | "toEndpoints" => selector_string(Some(v), "endpoints"),
+                    "fromNodes" | "toNodes" => selector_string(Some(v), "nodes"),
+                    "fromCIDRSet" | "toCIDRSet" => {
+                        let mut cidr = str_at(Some(v), "cidr")
+                            .or_else(|| {
+                                str_at(Some(v), "cidrGroupRef")
+                                    .map(|name| format!("cidrGroupRef={name}"))
+                            })
+                            .or_else(|| {
+                                selector_string(v.get("cidrGroupSelector"), "groups")
+                                    .map(|s| format!("cidrGroupSelector={s}"))
+                            })
+                            .unwrap_or_else(|| v.to_string());
+                        let except = strings_at(Some(v), "except");
+                        if !except.is_empty() {
+                            cidr.push_str(&format!(" except {}", except.join(", ")));
+                        }
+                        Some(cidr)
+                    }
+                    "toFQDNs" => Some(match_fields(v)),
+                    _ => v.as_str().map(str::to_owned),
+                }
+                .unwrap_or_else(|| v.to_string())
+            })
+            .collect::<Vec<_>>();
+        parts.push(format!("L3 {key}: {}", peers.join(" OR ")));
+    }
+    parts.join(" · ")
+}
+
+fn match_fields(value: &Value) -> String {
+    let Some(fields) = value.as_object().filter(|o| !o.is_empty()) else {
+        return value.to_string();
+    };
+    fields
+        .iter()
+        .map(|(key, v)| match v {
+            Value::String(s) => format!("{key}={s}"),
+            _ => format!("{key}={v}"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn port_group(group: &Value) -> String {
+    let ports = items(group, "ports")
+        .iter()
+        .map(|p| {
+            let mut port = p
+                .get("port")
+                .map(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| v.to_string())
+                })
+                .unwrap_or_else(|| "*".into());
+            if let Some(end) = p["endPort"].as_u64().filter(|n| *n > 0) {
+                port.push_str(&format!("-{end}"));
+            }
+            format!(
+                "{port}/{}",
+                p["protocol"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("ANY")
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut parts = vec![format!(
+        "L4 {}",
+        if ports.is_empty() {
+            "unspecified ports".into()
+        } else {
+            ports.join(", ")
+        }
+    )];
+    for protocol in ["http", "dns"] {
+        let rules = items(&group["rules"], protocol);
+        if !rules.is_empty() {
+            let matches = rules
+                .iter()
+                .map(match_fields)
+                .collect::<Vec<_>>()
+                .join(" OR ");
+            parts.push(format!("L7 {}: {matches}", protocol.to_uppercase()));
+        }
+    }
+    for key in [
+        "serverNames",
+        "listener",
+        "terminatingTLS",
+        "originatingTLS",
+    ] {
+        if let Some(v) = group.get(key) {
+            parts.push(format!("{key}: {v}"));
+        }
+    }
+    format!("[{}]", parts.join(" · "))
+}
+
+fn selector_string(selector: Option<&Value>, subject: &str) -> Option<String> {
+    let selector = selector?.as_object()?;
     let mut parts = Vec::new();
     if let Some(labels) = selector.get("matchLabels").and_then(Value::as_object) {
         let mut entries: BTreeMap<&str, &str> = BTreeMap::new();
@@ -519,7 +744,7 @@ fn selector_string(selector: Option<&Value>) -> Option<String> {
         }
     }
     if parts.is_empty() {
-        Some("{} (all endpoints)".into())
+        Some(format!("{{}} (all {subject})"))
     } else {
         Some(parts.join(", "))
     }
@@ -665,6 +890,73 @@ mod tests {
         object.metadata.namespace = namespace.map(str::to_owned);
         object.data = data;
         object
+    }
+
+    #[test]
+    fn cilium_specs_keep_targets_and_direction_defaults_separate() {
+        let p = cilium_policy_to_summary(
+            "CiliumClusterwideNetworkPolicy",
+            dynamic(
+                None,
+                json!({
+                    "specs":[
+                        {"endpointSelector":{}, "ingress":[], "egress":[{}]},
+                        {"nodeSelector":{}, "ingressDeny":[{"fromEntities":["host","cluster"]}],
+                         "egressDeny":[{"toCIDR":["192.0.2.0/24"]}],"enableDefaultDeny":{"egress":false}}
+                    ]
+                }),
+            ),
+        );
+        assert_eq!(
+            (p.ingress, p.egress, p.ingress_deny, p.egress_deny),
+            (0, 1, 1, 1)
+        );
+        let first = &p.specs[0];
+        assert!(!first.ingress.default_deny());
+        assert!(first.egress.default_deny());
+        assert!(first.egress.allow[0].contains("empty entry"));
+        let second = &p.specs[1];
+        assert_eq!(second.node_selector.as_deref(), Some("{} (all nodes)"));
+        assert!(second.ingress.default_deny());
+        assert!(second.ingress.deny[0].contains("host OR cluster"));
+        assert!(!second.egress.default_deny());
+        assert!(second.egress.deny[0].contains("192.0.2.0/24"));
+    }
+
+    #[test]
+    fn cilium_rule_details_preserve_peer_and_port_groups() {
+        let spec = policy_spec(&json!({
+            "endpointSelector":{"matchExpressions":[{"key":"role","operator":"In","values":["web","api"]}]},
+            "ingress":[{"fromEndpoints":[{"matchLabels":{"k8s:io.kubernetes.pod.namespace":"prod"}}],
+                "toPorts":[{"ports":[{"port":"http","protocol":"TCP"}],"rules":{"http":[{"method":"GET","path":"/health"}]}},
+                           {"ports":[{"port":"8000","endPort":8010}]}]},
+                {"fromEndpoints":[],"toPorts":[{"ports":[{"port":"80"}]}]}],
+            "egress":[{"toCIDRSet":[{"cidr":"10.0.0.0/8","except":["10.1.0.0/16"]},{"cidrGroupRef":"partners"}]},
+                {"toFQDNs":[{"matchName":"example.org"},{"matchPattern":"*.example.org"}]},
+                {"toPorts":[{"ports":[{"port":"53"}],"rules":{"dns":[{"matchPattern":"*"}]}}]}]
+        }));
+        assert!(spec.has_l7 && spec.has_fqdns);
+        assert!(
+            spec.endpoint_selector
+                .unwrap()
+                .contains("role In (web,api)")
+        );
+        for expected in [
+            "k8s:io.kubernetes.pod.namespace=prod",
+            "http/TCP · L7 HTTP",
+            "method=GET",
+            "path=/health",
+            "] · [L4 8000-8010/ANY",
+        ] {
+            assert!(spec.ingress.allow[0].contains(expected));
+        }
+        assert!(!spec.ingress.allow[1].contains("all peers"));
+        assert!(spec.egress.allow[0].contains("10.0.0.0/8 except 10.1.0.0/16"));
+        assert!(spec.egress.allow[0].contains("cidrGroupRef=partners"));
+        assert!(
+            spec.egress.allow[1].contains("matchName=example.org OR matchPattern=*.example.org")
+        );
+        assert!(spec.egress.allow[2].contains("53/ANY · L7 DNS: matchPattern=*"));
     }
 
     #[test]
