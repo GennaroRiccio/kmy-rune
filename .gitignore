@@ -4,3 +4,6 @@ agy.sh
 .agents/
 AGENTS.md
 .keep-the-why
+.claude/
+content/
+skills-locl.json
