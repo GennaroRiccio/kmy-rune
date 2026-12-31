@@ -1,0 +1,666 @@
+//! Read-only Cilium overview: configuration, component pods, nodes/IPAM,
+//! endpoints/identities, policies and optional Cilium CRDs.
+
+use rune::tok::{self, type_};
+use rune::{El, col, el, row, text};
+
+use crate::kube_client::cilium::{
+    CiliumCidrGroupSummary, CiliumEndpointSummary, CiliumL2AnnouncementSummary, CiliumNodeSummary,
+    CiliumPolicySummary, CiliumPoolSummary,
+};
+use crate::ui::components::{age, card, cell, cell_muted, pill, section_title, table_header};
+use crate::ui::state::AppState;
+use crate::ui::theme;
+
+pub fn view(s: &AppState, t: &tok::Theme) -> El {
+    let Some(snapshot) = &s.cilium else {
+        return col();
+    };
+
+    let mut page = col()
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .scroll(rune::ScrollSpec::default())
+        .gap(tok::space::S3)
+        .padding(tok::space::S3)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(tok::space::S3)
+                .child(
+                    text("Cilium")
+                        .font(type_::TITLE)
+                        .color(t.text)
+                        .padding(tok::space::S2),
+                )
+                .child(pill("read-only overview", theme::info()))
+                .child(el().grow(1.0))
+                .child(
+                    text(format!(
+                        "{} nodes · {} endpoints · {} identities · {} policies",
+                        snapshot.nodes.len(),
+                        snapshot.endpoints.len(),
+                        snapshot.identity_count,
+                        snapshot.policies.len()
+                    ))
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+                ),
+        );
+    if !snapshot.access_warnings.is_empty() {
+        page = page.child(access_warnings_notice(&snapshot.access_warnings, t));
+    }
+    page = page
+        .child(config_card(s, t))
+        .child(nodes_section(s, t))
+        .child(endpoints_section(s, t))
+        .child(policies_section(s, t))
+        .child(cidr_groups_section(s, t))
+        .child(lb_pools_section(s, t))
+        .child(pod_pools_section(s, t))
+        .child(l2_announcements_section(s, t));
+    page
+}
+
+fn access_warnings_notice(warnings: &[String], t: &tok::Theme) -> El {
+    let mut block = card(t)
+        .w_full()
+        .key("cilium-access-warnings")
+        .gap(tok::space::S1)
+        .child(
+            text("Partial Cilium view")
+                .font(type_::SECTION)
+                .color(theme::warn()),
+        )
+        .child(
+            text("Some Cilium resources could not be read with the current permissions; the view below is incomplete.")
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .w_full()
+                .wrap(),
+        );
+    for warning in warnings {
+        block = block.child(
+            text(warning.clone())
+                .font(type_::LABEL)
+                .color(t.text)
+                .w_full()
+                .wrap_anywhere(),
+        );
+    }
+    block
+}
+
+fn config_card(s: &AppState, t: &tok::Theme) -> El {
+    let snapshot = s.cilium.as_ref().expect("cilium snapshot");
+    let mut block = card(t).w_full().child(
+        row()
+            .w_full()
+            .items_center()
+            .gap(tok::space::S3)
+            .child(section_title("Configuration & components", t))
+            .child(el().grow(1.0)),
+    );
+
+    if let Some(config) = &snapshot.config {
+        block = block.child(
+            row()
+                .w_full()
+                .flex_wrap()
+                .gap(tok::space::S6)
+                .child(fact("Cluster", value(&config.cluster_name), t))
+                .child(fact("Cluster ID", value(&config.cluster_id), t))
+                .child(fact("CNI chaining", value(&config.cni_chaining_mode), t))
+                .child(fact("Routing", value(&config.routing_mode), t))
+                .child(fact("IPAM", value(&config.ipam), t))
+                .child(fact(
+                    "kube-proxy replacement",
+                    value(&config.kube_proxy_replacement),
+                    t,
+                ))
+                .child(fact("Tunnel protocol", value(&config.tunnel_protocol), t))
+                .child(fact("Hubble", value(&config.hubble_enabled), t))
+                .child(fact("IPv4 masquerade", value(&config.ipv4_masquerade), t)),
+        );
+    } else {
+        block = block.child(
+            text("No cilium-config ConfigMap found in kube-system.")
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .w_full()
+                .wrap(),
+        );
+    }
+
+    if !snapshot.available_kinds.is_empty() {
+        block = block.child(
+            text(format!(
+                "Available Cilium CRDs: {}",
+                snapshot.available_kinds.join(", ")
+            ))
+            .font(type_::LABEL)
+            .color(t.text_secondary)
+            .w_full()
+            .wrap(),
+        );
+    }
+
+    let pods: Vec<_> = s.cilium_component_pods().collect();
+    if pods.is_empty() {
+        block = block.child(
+            text("No Cilium component pods in the current pod snapshot.")
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .w_full()
+                .wrap(),
+        );
+    } else {
+        let mut rows = col().w_full().gap(1.0);
+        for pod in pods {
+            let phase = pod.status.to_string();
+            let healthy = pod.ready == "1/1" || phase == "Running";
+            rows = rows.child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .gap(tok::space::S3)
+                    .px(tok::space::S2)
+                    .py(4.0)
+                    .key(format!("cilium-pod-{}/{}", pod.namespace, pod.name))
+                    .child(cell(&pod.name, 260.0, t))
+                    .child(cell_muted(&pod.namespace, 130.0, t))
+                    .child(cell_muted(
+                        pod.node.as_deref().unwrap_or("<unset>"),
+                        130.0,
+                        t,
+                    ))
+                    .child(el().w(70.0).child(pill(
+                        &pod.ready,
+                        if healthy {
+                            theme::good()
+                        } else {
+                            theme::warn()
+                        },
+                    )))
+                    .child(el().w(100.0).child(pill(
+                        &phase,
+                        if healthy {
+                            theme::good()
+                        } else {
+                            theme::warn()
+                        },
+                    )))
+                    .child(cell_muted(format!("{} restarts", pod.restarts), 90.0, t))
+                    .child(cell_muted(age(pod.age_secs), 60.0, t)),
+            );
+        }
+        block = block.child(rows);
+    }
+    block
+}
+
+fn value(value: &Option<String>) -> String {
+    value.clone().unwrap_or_else(|| "unset".into())
+}
+
+fn fact(label: &str, value: String, t: &tok::Theme) -> El {
+    col()
+        .gap(2.0)
+        .child(
+            text(label.to_string())
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        )
+        .child(text(value).font(type_::BODY).color(t.text))
+}
+
+fn nodes_section(s: &AppState, t: &tok::Theme) -> El {
+    let nodes = s.cilium.as_ref().map(|c| c.nodes.as_slice()).unwrap_or(&[]);
+    let rows: Vec<El> = nodes.iter().map(|node| node_row(node, t)).collect();
+    col()
+        .w_full()
+        .gap(tok::space::S1)
+        .child(section_heading(
+            "Nodes & IPAM",
+            rows.len(),
+            rows.len(),
+            "CiliumNode allocation state",
+            t,
+        ))
+        .child(table_header(
+            &[
+                ("Node", 180.0),
+                ("Addresses", 300.0),
+                ("Pod CIDRs", 200.0),
+                ("IPAM pools", 100.0),
+                ("Age", 60.0),
+            ],
+            t,
+        ))
+        .child(if rows.is_empty() {
+            empty_line("No CiliumNode objects found.", t)
+        } else {
+            stacked(rows)
+        })
+}
+
+fn node_row(node: &CiliumNodeSummary, t: &tok::Theme) -> El {
+    row()
+        .w_full()
+        .gap(tok::space::S3)
+        .px(tok::space::S3)
+        .py(6.0)
+        .items_center()
+        .key(format!("cilium-node-{}", node.name))
+        .child(cell(&node.name, 180.0, t))
+        .child(cell_muted(or_unset(&node.addresses), 300.0, t))
+        .child(cell_muted(or_unset(&node.pod_cidrs), 200.0, t))
+        .child(cell_muted(node.ipam_pools.to_string(), 100.0, t))
+        .child(cell_muted(age(node.age_secs), 60.0, t))
+}
+
+fn endpoints_section(s: &AppState, t: &tok::Theme) -> El {
+    let snapshot = s.cilium.as_ref().expect("cilium snapshot");
+    let rows: Vec<El> = snapshot
+        .endpoints
+        .iter()
+        .map(|endpoint| endpoint_row(endpoint, t))
+        .collect();
+    let hint = format!("{} identities", snapshot.identity_count);
+    col()
+        .w_full()
+        .gap(tok::space::S1)
+        .child(section_heading(
+            "Endpoints",
+            rows.len(),
+            rows.len(),
+            &hint,
+            t,
+        ))
+        .child(table_header(
+            &[
+                ("Namespace", 120.0),
+                ("Name", 240.0),
+                ("ID", 60.0),
+                ("Identity", 90.0),
+                ("Labels", 70.0),
+                ("State", 130.0),
+                ("IPv4", 130.0),
+                ("Node", 130.0),
+                ("Age", 55.0),
+            ],
+            t,
+        ))
+        .child(if rows.is_empty() {
+            empty_line("No CiliumEndpoint objects found.", t)
+        } else {
+            stacked(rows)
+        })
+}
+
+fn endpoint_row(endpoint: &CiliumEndpointSummary, t: &tok::Theme) -> El {
+    row()
+        .w_full()
+        .gap(tok::space::S3)
+        .px(tok::space::S3)
+        .py(6.0)
+        .items_center()
+        .key(format!(
+            "cilium-endpoint-{}/{}",
+            endpoint.namespace, endpoint.name
+        ))
+        .child(cell_muted(&endpoint.namespace, 120.0, t))
+        .child(cell(&endpoint.name, 240.0, t))
+        .child(cell_muted(optional_i64(endpoint.id), 60.0, t))
+        .child(cell_muted(optional_i64(endpoint.identity_id), 90.0, t))
+        .child(cell_muted(endpoint.identity_labels.to_string(), 70.0, t))
+        .child(cell_muted(
+            endpoint.state.clone().unwrap_or_else(|| "unset".into()),
+            130.0,
+            t,
+        ))
+        .child(cell_muted(
+            endpoint.ipv4.clone().unwrap_or_else(|| "unset".into()),
+            130.0,
+            t,
+        ))
+        .child(cell_muted(
+            endpoint.node.clone().unwrap_or_else(|| "unset".into()),
+            130.0,
+            t,
+        ))
+        .child(cell_muted(age(endpoint.age_secs), 55.0, t))
+}
+
+fn policies_section(s: &AppState, t: &tok::Theme) -> El {
+    let policies = s
+        .cilium
+        .as_ref()
+        .map(|c| c.policies.as_slice())
+        .unwrap_or(&[]);
+    let rows: Vec<El> = policies
+        .iter()
+        .map(|policy| policy_row(policy, t))
+        .collect();
+    col()
+        .w_full()
+        .gap(tok::space::S1)
+        .child(section_heading(
+            "Policies",
+            rows.len(),
+            rows.len(),
+            "CiliumNetworkPolicy and CiliumClusterwideNetworkPolicy",
+            t,
+        ))
+        .child(table_header(
+            &[
+                ("Kind", 220.0),
+                ("Namespace", 110.0),
+                ("Name", 190.0),
+                ("Selector", 240.0),
+                ("Ingress", 75.0),
+                ("Egress", 70.0),
+                ("Deny in/out", 100.0),
+                ("Age", 55.0),
+            ],
+            t,
+        ))
+        .child(if rows.is_empty() {
+            empty_line("No Cilium policies found.", t)
+        } else {
+            stacked(rows)
+        })
+}
+
+fn policy_row(policy: &CiliumPolicySummary, t: &tok::Theme) -> El {
+    let key = format!(
+        "cilium-policy-{}-{}",
+        policy.kind,
+        policy
+            .namespace
+            .as_ref()
+            .map(|ns| format!("{ns}/{}", policy.name))
+            .unwrap_or_else(|| policy.name.clone())
+    );
+    row()
+        .w_full()
+        .gap(tok::space::S3)
+        .px(tok::space::S3)
+        .py(6.0)
+        .items_center()
+        .key(key)
+        .child(cell(&policy.kind, 220.0, t))
+        .child(cell_muted(
+            policy.namespace.as_deref().unwrap_or("cluster"),
+            110.0,
+            t,
+        ))
+        .child(cell(&policy.name, 190.0, t))
+        .child(cell_muted(
+            policy.selector.clone().unwrap_or_else(|| "unset".into()),
+            240.0,
+            t,
+        ))
+        .child(cell_muted(policy.ingress.to_string(), 75.0, t))
+        .child(cell_muted(policy.egress.to_string(), 70.0, t))
+        .child(cell_muted(
+            format!("{} / {}", policy.ingress_deny, policy.egress_deny),
+            100.0,
+            t,
+        ))
+        .child(cell_muted(age(policy.age_secs), 55.0, t))
+}
+
+fn cidr_groups_section(s: &AppState, t: &tok::Theme) -> El {
+    let groups = s
+        .cilium
+        .as_ref()
+        .map(|c| c.cidr_groups.as_slice())
+        .unwrap_or(&[]);
+    let rows: Vec<El> = groups
+        .iter()
+        .map(|group| cidr_group_row(group, t))
+        .collect();
+    col()
+        .w_full()
+        .gap(tok::space::S1)
+        .child(section_heading(
+            "CIDR groups",
+            rows.len(),
+            rows.len(),
+            "CiliumCIDRGroup",
+            t,
+        ))
+        .child(table_header(
+            &[
+                ("Name", 200.0),
+                ("CIDRs", 500.0),
+                ("Count", 70.0),
+                ("Age", 60.0),
+            ],
+            t,
+        ))
+        .child(if rows.is_empty() {
+            empty_line("No CiliumCIDRGroup objects found.", t)
+        } else {
+            stacked(rows)
+        })
+}
+
+fn cidr_group_row(group: &CiliumCidrGroupSummary, t: &tok::Theme) -> El {
+    row()
+        .w_full()
+        .gap(tok::space::S3)
+        .px(tok::space::S3)
+        .py(6.0)
+        .items_center()
+        .key(format!("cilium-cidr-group-{}", group.name))
+        .child(cell(&group.name, 200.0, t))
+        .child(cell_muted(or_unset(&group.cidrs), 500.0, t))
+        .child(cell_muted(group.cidrs.len().to_string(), 70.0, t))
+        .child(cell_muted(age(group.age_secs), 60.0, t))
+}
+
+fn pool_section(
+    title: &str,
+    hint: &str,
+    key_prefix: &str,
+    empty: &str,
+    pools: &[CiliumPoolSummary],
+    t: &tok::Theme,
+) -> El {
+    let rows: Vec<El> = pools
+        .iter()
+        .map(|pool| pool_row(pool, key_prefix, t))
+        .collect();
+    let total = rows.len();
+    col()
+        .w_full()
+        .gap(tok::space::S1)
+        .child(section_heading(title, total, total, hint, t))
+        .child(table_header(
+            &[
+                ("Name", 200.0),
+                ("CIDRs", 400.0),
+                ("Detail", 180.0),
+                ("Age", 60.0),
+            ],
+            t,
+        ))
+        .child(if rows.is_empty() {
+            empty_line(empty, t)
+        } else {
+            stacked(rows)
+        })
+}
+
+fn lb_pools_section(s: &AppState, t: &tok::Theme) -> El {
+    let pools = s
+        .cilium
+        .as_ref()
+        .map(|c| c.lb_ip_pools.as_slice())
+        .unwrap_or(&[]);
+    pool_section(
+        "Load balancer IP pools",
+        "CiliumLoadBalancerIPPool",
+        "cilium-lb-pool",
+        "No CiliumLoadBalancerIPPool objects found.",
+        pools,
+        t,
+    )
+}
+
+fn pod_pools_section(s: &AppState, t: &tok::Theme) -> El {
+    let pools = s
+        .cilium
+        .as_ref()
+        .map(|c| c.pod_ip_pools.as_slice())
+        .unwrap_or(&[]);
+    pool_section(
+        "Pod IP pools",
+        "CiliumPodIPPool (v2alpha1)",
+        "cilium-pod-pool",
+        "No CiliumPodIPPool objects found.",
+        pools,
+        t,
+    )
+}
+
+fn pool_row(pool: &CiliumPoolSummary, key_prefix: &str, t: &tok::Theme) -> El {
+    row()
+        .w_full()
+        .gap(tok::space::S3)
+        .px(tok::space::S3)
+        .py(6.0)
+        .items_center()
+        .key(format!("{key_prefix}-{}", pool.name))
+        .child(cell(&pool.name, 200.0, t))
+        .child(cell_muted(or_unset(&pool.cidrs), 400.0, t))
+        .child(cell_muted(
+            pool.detail.clone().unwrap_or_else(|| "unset".into()),
+            180.0,
+            t,
+        ))
+        .child(cell_muted(age(pool.age_secs), 60.0, t))
+}
+
+fn l2_announcements_section(s: &AppState, t: &tok::Theme) -> El {
+    let policies = s
+        .cilium
+        .as_ref()
+        .map(|c| c.l2_announcement_policies.as_slice())
+        .unwrap_or(&[]);
+    let rows: Vec<El> = policies
+        .iter()
+        .map(|policy| l2_announcement_row(policy, t))
+        .collect();
+    let total = rows.len();
+    col()
+        .w_full()
+        .gap(tok::space::S1)
+        .child(section_heading(
+            "L2 announcements",
+            total,
+            total,
+            "CiliumL2AnnouncementPolicy (v2alpha1)",
+            t,
+        ))
+        .child(table_header(
+            &[
+                ("Name", 200.0),
+                ("Interfaces", 240.0),
+                ("LB IPs", 80.0),
+                ("External IPs", 100.0),
+                ("Age", 60.0),
+            ],
+            t,
+        ))
+        .child(if rows.is_empty() {
+            empty_line("No CiliumL2AnnouncementPolicy objects found.", t)
+        } else {
+            stacked(rows)
+        })
+}
+
+fn l2_announcement_row(policy: &CiliumL2AnnouncementSummary, t: &tok::Theme) -> El {
+    row()
+        .w_full()
+        .gap(tok::space::S3)
+        .px(tok::space::S3)
+        .py(6.0)
+        .items_center()
+        .key(format!("cilium-l2-announcement-{}", policy.name))
+        .child(cell(&policy.name, 200.0, t))
+        .child(cell_muted(or_unset(&policy.interfaces), 240.0, t))
+        .child(cell_muted(
+            if policy.load_balancer_ips {
+                "yes"
+            } else {
+                "no"
+            },
+            80.0,
+            t,
+        ))
+        .child(cell_muted(
+            if policy.external_ips { "yes" } else { "no" },
+            100.0,
+            t,
+        ))
+        .child(cell_muted(age(policy.age_secs), 60.0, t))
+}
+
+fn section_heading(title: &str, shown: usize, total: usize, hint: &str, t: &tok::Theme) -> El {
+    row()
+        .w_full()
+        .items_center()
+        .gap(tok::space::S3)
+        .child(
+            text(title.to_string())
+                .font(type_::SECTION)
+                .color(t.text)
+                .padding(tok::space::S2),
+        )
+        .child(
+            text(format!("{shown} of {total}"))
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        )
+        .child(el().grow(1.0))
+        .child(
+            text(hint.to_string())
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        )
+}
+
+fn stacked(rows: Vec<El>) -> El {
+    let mut column = col().w_full().gap(1.0);
+    for row in rows {
+        column = column.child(row);
+    }
+    column
+}
+
+fn empty_line(message: &str, t: &tok::Theme) -> El {
+    el().w_full().py(tok::space::S3).px(tok::space::S3).child(
+        text(message.to_string())
+            .font(type_::LABEL)
+            .color(t.text_secondary),
+    )
+}
+
+fn or_unset(values: &[String]) -> String {
+    if values.is_empty() {
+        "unset".into()
+    } else {
+        values.join(", ")
+    }
+}
+
+fn optional_i64(value: Option<i64>) -> String {
+    value
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "unset".into())
+}

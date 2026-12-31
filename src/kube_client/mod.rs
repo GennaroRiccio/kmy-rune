@@ -3,6 +3,7 @@
 //! Wraps `kube-rs` to provide domain-specific methods for the UI.
 
 pub mod calico;
+pub mod cilium;
 pub mod deployments;
 pub mod events;
 pub mod exec;

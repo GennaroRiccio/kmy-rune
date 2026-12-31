@@ -19,6 +19,7 @@ use crate::config::AppConfig;
 use crate::kube_client::{
     KubeClient,
     calico::CalicoSnapshot,
+    cilium::CiliumSnapshot,
     deployments::{DeploymentDetail, DeploymentSummary},
     events::EventSummary,
     gateway::{GatewaySummary, HttpRouteSummary},
@@ -88,6 +89,8 @@ pub enum Update {
     HttpRoutes(Vec<HttpRouteSummary>),
     /// Read-only Calico snapshot; `None` when Calico is not installed.
     Calico(Option<CalicoSnapshot>),
+    /// Read-only Cilium snapshot; `None` when Cilium is not installed.
+    Cilium(Option<CiliumSnapshot>),
     PersistentVolumes(Vec<PvSummary>),
     Claims(Vec<PvcSummary>),
     Events(Vec<EventSummary>),
@@ -227,6 +230,7 @@ async fn serve(mut worker: Worker) {
             ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
             let mut gateway_absent = false;
             let mut calico_absent = false;
+            let mut cilium_absent = false;
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {},
@@ -242,6 +246,7 @@ async fn serve(mut worker: Worker) {
                     &inputs,
                     &mut gateway_absent,
                     &mut calico_absent,
+                    &mut cilium_absent,
                 )
                 .await;
             }
@@ -289,6 +294,7 @@ async fn refresh_samples(
     inputs: &watch::Inputs,
     gateway_absent: &mut bool,
     calico_absent: &mut bool,
+    cilium_absent: &mut bool,
 ) {
     let send_update = |u| {
         let _ = tx.send(u);
@@ -301,6 +307,9 @@ async fn refresh_samples(
     }
     if !*calico_absent {
         refresh_calico(&backend.kube, tx, calico_absent).await;
+    }
+    if !*cilium_absent {
+        refresh_cilium(&backend.kube, tx, cilium_absent).await;
     }
 
     backend.metrics.scrape_nodes().await;
@@ -356,6 +365,24 @@ async fn refresh_calico(kube: &KubeClient, tx: &mpsc::Sender<Update>, absent: &m
             send_update(Update::Calico(None));
         }
         Err(error) => tracing::warn!("calico: {error}"),
+    }
+}
+
+/// Load read-only Cilium summaries when the CRDs are installed.
+///
+/// Absence is cached after a 404 while permission or transient failures keep
+/// retrying and only log a warning.
+async fn refresh_cilium(kube: &KubeClient, tx: &mpsc::Sender<Update>, absent: &mut bool) {
+    let send_update = |u| {
+        let _ = tx.send(u);
+    };
+    match kube.list_cilium().await {
+        Ok(Some(snapshot)) => send_update(Update::Cilium(Some(snapshot))),
+        Ok(None) => {
+            *absent = true;
+            send_update(Update::Cilium(None));
+        }
+        Err(error) => tracing::warn!("cilium: {error}"),
     }
 }
 

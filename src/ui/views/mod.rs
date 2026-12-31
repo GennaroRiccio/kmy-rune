@@ -3,6 +3,7 @@
 pub mod alerts;
 pub mod app_logs;
 pub mod calico;
+pub mod cilium;
 pub(crate) mod connections;
 pub mod deployments;
 pub mod endpoints;
@@ -384,6 +385,7 @@ fn sidebar(s: &AppState, t: &tok::Theme) -> El {
                 (Endpoints, "⋯"),
                 (NetworkPolicies, "◇"),
                 (Calico, "◈"),
+                (Cilium, "◎"),
                 (Gateways, "⇄"),
                 (HttpRoutes, "↳"),
             ],
@@ -404,6 +406,7 @@ fn sidebar(s: &AppState, t: &tok::Theme) -> El {
         for &(tab, icon) in *tabs {
             if (tab.needs_gateway_api() && !s.gateway_api)
                 || (tab.needs_calico() && s.calico.is_none())
+                || (tab.needs_cilium() && s.cilium.is_none())
             {
                 continue;
             }
@@ -470,6 +473,7 @@ fn content(s: &AppState, t: &tok::Theme) -> El {
                 NavTab::Endpoints => endpoints::view(s, t),
                 NavTab::NetworkPolicies => network_policies::view(s, t),
                 NavTab::Calico => calico::view(s, t),
+                NavTab::Cilium => cilium::view(s, t),
                 NavTab::Volumes => volumes::view(s, t),
                 NavTab::Metrics => metrics::view(s, t),
                 NavTab::Connections => connections::view(s, t),

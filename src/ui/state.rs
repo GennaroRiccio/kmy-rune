@@ -23,6 +23,7 @@ use crate::{
             CalicoBgpConfig, CalicoBgpPeer, CalicoInstallation, CalicoIpPool, CalicoIpamBlock,
             CalicoPolicy, CalicoResourceSummary, CalicoSnapshot,
         },
+        cilium::CiliumSnapshot,
         deployments::{DeploymentDetail, DeploymentSummary},
         events::{EventSummary, EventType},
         gateway::{GatewaySummary, HttpRouteSummary},
@@ -98,6 +99,7 @@ pub enum NavTab {
     Endpoints,
     NetworkPolicies,
     Calico,
+    Cilium,
     Volumes,
     Metrics,
     Connections,
@@ -151,9 +153,10 @@ impl NavTab {
     /// Tabs in sidebar order.
     ///
     /// `Gateways` and `HttpRoutes` only render when the cluster exposes the
-    /// Gateway API; see [`NavTab::needs_gateway_api`]. `Calico` only renders
-    /// when Calico CRDs are detected; see [`NavTab::needs_calico`].
-    pub const ALL: [NavTab; 25] = [
+    /// Gateway API; see [`NavTab::needs_gateway_api`]. `Calico` and `Cilium`
+    /// only render when their CRDs are detected; see [`NavTab::needs_calico`]
+    /// and [`NavTab::needs_cilium`].
+    pub const ALL: [NavTab; 26] = [
         NavTab::Overview,
         NavTab::Nodes,
         NavTab::Namespaces,
@@ -168,6 +171,7 @@ impl NavTab {
         NavTab::Endpoints,
         NavTab::NetworkPolicies,
         NavTab::Calico,
+        NavTab::Cilium,
         NavTab::Volumes,
         NavTab::Metrics,
         NavTab::Connections,
@@ -197,6 +201,7 @@ impl NavTab {
             NavTab::Endpoints => "Endpoints",
             NavTab::NetworkPolicies => "Network Policies",
             NavTab::Calico => "Calico",
+            NavTab::Cilium => "Cilium",
             NavTab::Volumes => "Volumes",
             NavTab::Metrics => "Metrics",
             NavTab::Connections => "Connections",
@@ -219,6 +224,11 @@ impl NavTab {
     /// Tabs that only make sense when Calico CRDs are installed.
     pub fn needs_calico(self) -> bool {
         matches!(self, NavTab::Calico)
+    }
+
+    /// Tabs that only make sense when Cilium CRDs are installed.
+    pub fn needs_cilium(self) -> bool {
+        matches!(self, NavTab::Cilium)
     }
 }
 
@@ -276,6 +286,9 @@ pub struct AppState {
     // --- Calico (optional; None when the CRDs are absent) ---
     pub calico: Option<CalicoSnapshot>,
     pub selected_calico_policy: Option<String>,
+
+    // --- Cilium (optional; None when the CRDs are absent) ---
+    pub cilium: Option<CiliumSnapshot>,
 
     // --- detail panel ---
     pub selected_pod: Option<String>,
@@ -813,6 +826,7 @@ impl AppState {
             gateway_api: false,
             calico: None,
             selected_calico_policy: None,
+            cilium: None,
             pvs: Vec::new(),
             pvcs: Vec::new(),
             events: Vec::new(),
@@ -1066,6 +1080,13 @@ impl AppState {
                         });
                 if !selection_exists {
                     self.selected_calico_policy = None;
+                }
+            }
+            Update::Cilium(snapshot) => {
+                let supported = snapshot.is_some();
+                self.cilium = snapshot;
+                if !supported && self.active_tab.needs_cilium() {
+                    self.active_tab = NavTab::Overview;
                 }
             }
             Update::PersistentVolumes(pvs) => self.pvs = pvs,
@@ -1818,6 +1839,7 @@ impl AppState {
             .filter(|tab| {
                 (!tab.needs_gateway_api() || self.gateway_api)
                     && (!tab.needs_calico() || self.calico.is_some())
+                    && (!tab.needs_cilium() || self.cilium.is_some())
             })
             .map(|tab| PaletteEntry {
                 label: format!("Go to {}", tab.label()),
@@ -2048,6 +2070,18 @@ impl AppState {
             pod.namespace == "calico-system"
                 || pod.namespace == "tigera-system"
                 || pod.name.starts_with("calico-")
+        })
+    }
+
+    /// Cilium system pods (agent, operator, envoyd, relay) from the watched pod list.
+    pub fn cilium_component_pods(&self) -> impl Iterator<Item = &PodSummary> {
+        self.pods.iter().filter(|pod| {
+            pod.namespace == "cilium-system"
+                || pod.name.starts_with("cilium-")
+                || matches!(
+                    pod.labels.get("k8s-app").map(String::as_str),
+                    Some("cilium" | "cilium-operator" | "cilium-envoy" | "hubble-relay")
+                )
         })
     }
 
@@ -5815,5 +5849,178 @@ mod tests {
         assert_eq!(dialog.yaml_text.text, content);
         assert!(dialog.file_note.as_deref().unwrap().contains("picked.yaml"));
         assert!(dialog.error.is_none());
+    }
+
+    fn cilium_snapshot() -> CiliumSnapshot {
+        CiliumSnapshot {
+            config: Some(crate::kube_client::cilium::CiliumConfig {
+                cluster_name: Some("kind-kind".into()),
+                cluster_id: Some("1".into()),
+                cni_chaining_mode: Some("generic-veth".into()),
+                routing_mode: Some("native".into()),
+                ipam: Some("cluster-pool".into()),
+                kube_proxy_replacement: Some("false".into()),
+                tunnel_protocol: Some("vxlan".into()),
+                hubble_enabled: Some("true".into()),
+                ipv4_masquerade: Some("false".into()),
+            }),
+            nodes: vec![crate::kube_client::cilium::CiliumNodeSummary {
+                name: "kind-control-plane".into(),
+                addresses: vec![
+                    "InternalIP=172.18.0.2".into(),
+                    "CiliumInternalIP=10.245.0.35".into(),
+                ],
+                pod_cidrs: vec!["10.245.0.0/24".into()],
+                ipam_pools: 0,
+                age_secs: 120,
+            }],
+            endpoints: vec![crate::kube_client::cilium::CiliumEndpointSummary {
+                name: "coredns-abc".into(),
+                namespace: "kube-system".into(),
+                id: Some(41),
+                identity_id: Some(51985),
+                identity_labels: 4,
+                state: Some("ready".into()),
+                ipv4: Some("10.244.0.17".into()),
+                node: Some("kind-control-plane".into()),
+                age_secs: 60,
+            }],
+            identity_count: 1,
+            policies: vec![crate::kube_client::cilium::CiliumPolicySummary {
+                kind: "CiliumNetworkPolicy".into(),
+                namespace: Some("prod".into()),
+                name: "allow-dns".into(),
+                selector: Some("app=web".into()),
+                ingress: 1,
+                egress: 0,
+                ingress_deny: 0,
+                egress_deny: 1,
+                age_secs: 90,
+            }],
+            cidr_groups: vec![crate::kube_client::cilium::CiliumCidrGroupSummary {
+                name: "partners".into(),
+                cidrs: vec!["10.0.0.0/24".into()],
+                age_secs: 90,
+            }],
+            pod_ip_pools: vec![crate::kube_client::cilium::CiliumPoolSummary {
+                kind: "CiliumPodIPPool".into(),
+                name: "default".into(),
+                cidrs: vec!["10.245.0.0/16".into()],
+                detail: Some("maskSize=24".into()),
+                age_secs: 90,
+            }],
+            lb_ip_pools: vec![crate::kube_client::cilium::CiliumPoolSummary {
+                kind: "CiliumLoadBalancerIPPool".into(),
+                name: "lb-pool".into(),
+                cidrs: vec!["192.0.2.0/24".into()],
+                detail: Some("disabled=false".into()),
+                age_secs: 90,
+            }],
+            l2_announcement_policies: vec![
+                crate::kube_client::cilium::CiliumL2AnnouncementSummary {
+                    name: "l2-policy".into(),
+                    interfaces: vec!["eth0".into()],
+                    load_balancer_ips: true,
+                    external_ips: false,
+                    age_secs: 90,
+                },
+            ],
+            available_kinds: vec![
+                "CiliumNode".into(),
+                "CiliumNetworkPolicy".into(),
+                "CiliumEndpoint".into(),
+            ],
+            access_warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn cilium_tab_follows_detection_and_resets_when_absent() {
+        let mut state = test_state();
+        assert!(
+            !state
+                .palette_entries()
+                .iter()
+                .any(|entry| entry.action == PaletteAction::Navigate(NavTab::Cilium))
+        );
+        state.active_tab = NavTab::Cilium;
+        state.apply(Update::Cilium(None));
+        assert_eq!(state.active_tab, NavTab::Overview);
+
+        state.apply(Update::Cilium(Some(cilium_snapshot())));
+        assert!(
+            state
+                .palette_entries()
+                .iter()
+                .any(|entry| entry.action == PaletteAction::Navigate(NavTab::Cilium))
+        );
+        state.active_tab = NavTab::Cilium;
+        state.apply(Update::Cilium(None));
+        assert_eq!(state.active_tab, NavTab::Overview);
+    }
+
+    #[test]
+    fn cilium_view_renders_read_only_overview_and_warnings() {
+        let warning = "Could not list CiliumEndpoint: 403 Forbidden";
+        let mut state = test_state();
+        let mut snapshot = cilium_snapshot();
+        snapshot.access_warnings = vec![warning.into()];
+        state.apply(Update::Cilium(Some(snapshot)));
+        state.pods = vec![
+            pod("cilium-nwflm", "kube-system"),
+            pod("cilium-operator-abc", "kube-system"),
+            pod("web-0", "prod"),
+        ];
+        state.active_tab = NavTab::Cilium;
+        assert_eq!(state.cilium_component_pods().count(), 2);
+
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::ui::views::root_view,
+            (1400.0, 2200.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.3);
+
+        let texts: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter_map(|element| element.text)
+            .collect();
+        for expected in [
+            "Cilium",
+            "read-only overview",
+            "Partial Cilium view",
+            warning,
+            "generic-veth",
+            "kind-control-plane",
+            "coredns-abc",
+            "allow-dns",
+            "partners",
+            "lb-pool",
+            "default",
+            "l2-policy",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing {expected:?} in {texts:?}"
+            );
+        }
+        for key in [
+            "cilium-access-warnings",
+            "cilium-pod-kube-system/cilium-nwflm",
+            "cilium-pod-kube-system/cilium-operator-abc",
+            "cilium-node-kind-control-plane",
+            "cilium-endpoint-kube-system/coredns-abc",
+            "cilium-policy-CiliumNetworkPolicy-prod/allow-dns",
+            "cilium-cidr-group-partners",
+            "cilium-pod-pool-default",
+            "cilium-lb-pool-lb-pool",
+            "cilium-l2-announcement-l2-policy",
+        ] {
+            assert!(rt.find(key).is_some(), "missing key {key}");
+        }
+        assert!(rt.find("cilium-pod-prod/web-0").is_none());
     }
 }
