@@ -265,6 +265,10 @@ pub struct ManifestEditPreview {
     pub diff: String,
     /// A create preview posts a new object instead of patching an existing one.
     pub creating: bool,
+    /// Operational risks that require explicit acknowledgment before apply.
+    pub warnings: Vec<String>,
+    /// Human-readable summary of the fields and object touched by this change.
+    pub impact: Vec<String>,
     payload: serde_json::Value,
 }
 
@@ -277,6 +281,8 @@ impl ManifestEditPreview {
             name: name.into(),
             diff: diff.into(),
             creating: false,
+            warnings: Vec::new(),
+            impact: Vec::new(),
             payload: serde_json::Value::Null,
         }
     }
@@ -294,6 +300,8 @@ impl ManifestEditPreview {
             name: name.into(),
             diff: diff.into(),
             creating: true,
+            warnings: Vec::new(),
+            impact: Vec::new(),
             payload: serde_json::Value::Null,
         }
     }
@@ -306,6 +314,17 @@ pub struct AppliedManifest {
     pub namespace: String,
     pub name: String,
     pub creating: bool,
+}
+
+/// A reviewed delete, including the live object that would be removed.
+#[derive(Debug, Clone)]
+pub struct ManifestDeletePreview {
+    pub kind: EditableKind,
+    pub namespace: String,
+    pub name: String,
+    pub yaml: String,
+    pub warnings: Vec<String>,
+    pub impact: Vec<String>,
 }
 
 /// Starting manifest for a new editable resource.
@@ -410,6 +429,7 @@ impl KubeClient {
         yaml: &str,
     ) -> Result<ManifestEditPreview> {
         let (name, mut edited) = parse_manifest_edit(kind, namespace, name, yaml)?;
+        validate_calico_object(kind, &edited)?;
         let (_, before) = parse_manifest_edit(kind, namespace, &name, &original.yaml)?;
         // Remove individual annotations, preserving hidden kubectl bookkeeping.
         if before["metadata"]["annotations"].is_object()
@@ -431,12 +451,16 @@ impl KubeClient {
             .context_radius(3)
             .header("live", "dry-run")
             .to_string();
+        let warnings = calico_warnings(kind, &name);
+        let impact = change_impact(kind, namespace, &name, &patch, false);
         Ok(ManifestEditPreview {
             kind,
             namespace: namespace.into(),
             name,
             diff,
             creating: false,
+            warnings,
+            impact,
             payload: patch,
         })
     }
@@ -456,6 +480,7 @@ impl KubeClient {
             )));
         }
         let (name, object) = parse_manifest_create(kind, namespace, yaml)?;
+        validate_calico_object(kind, &object)?;
         let dynamic = dynamic_object(object.clone())?;
         let proposed = self
             .editable_api(kind, namespace)
@@ -474,12 +499,16 @@ impl KubeClient {
             .context_radius(3)
             .header("new", "dry-run")
             .to_string();
+        let warnings = calico_warnings(kind, &name);
+        let impact = change_impact(kind, namespace, &name, &object, true);
         Ok(ManifestEditPreview {
             kind,
             namespace: namespace.into(),
             name,
             diff,
             creating: true,
+            warnings,
+            impact,
             payload: object,
         })
     }
@@ -536,6 +565,261 @@ impl KubeClient {
             .map_err(|error| api_error(kind, error))?;
         Ok(())
     }
+
+    /// Fetch the live object and ask the API server to dry-run its deletion.
+    #[instrument(skip(self))]
+    pub async fn preview_delete_resource(
+        &self,
+        kind: EditableKind,
+        namespace: &str,
+        name: &str,
+    ) -> Result<ManifestDeletePreview> {
+        if !kind.supports_delete() {
+            return Err(Error::InvalidResource(format!(
+                "Deleting {} is not supported",
+                kind.label()
+            )));
+        }
+        let snapshot = self.get_editable_manifest(kind, namespace, name).await?;
+        self.editable_api(kind, namespace)
+            .delete(
+                name,
+                &DeleteParams {
+                    dry_run: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|error| api_error(kind, error))?;
+        let warnings = calico_delete_warnings(kind, name);
+        let impact = vec![
+            format!("Deletes {} {}", kind.label(), resource_ref(kind, namespace, name)),
+            "Kubernetes removes the object with the default propagation policy; this cannot be undone."
+                .into(),
+        ];
+        Ok(ManifestDeletePreview {
+            kind,
+            namespace: namespace.into(),
+            name: name.into(),
+            yaml: snapshot.yaml,
+            warnings,
+            impact,
+        })
+    }
+}
+
+/// Parse an IPv4/IPv6 CIDR into `(is_ipv4, network_address, prefix_length)`.
+fn parse_cidr(cidr: &str) -> Option<(bool, u128, u8)> {
+    let (address, prefix) = cidr.split_once('/')?;
+    let address: std::net::IpAddr = address.parse().ok()?;
+    let prefix: u8 = prefix.parse().ok()?;
+    let (is_v4, bits, value) = match address {
+        std::net::IpAddr::V4(ip) => (true, 32, u32::from(ip) as u128),
+        std::net::IpAddr::V6(ip) => (false, 128, u128::from(ip)),
+    };
+    if prefix > bits {
+        return None;
+    }
+    Some((is_v4, value, prefix))
+}
+
+/// Whether two IPv4/IPv6 CIDRs overlap.
+pub fn cidr_overlaps(left: &str, right: &str) -> bool {
+    let (Some((left_v4, left_addr, left_prefix)), Some((right_v4, right_addr, right_prefix))) =
+        (parse_cidr(left), parse_cidr(right))
+    else {
+        return false;
+    };
+    if left_v4 != right_v4 {
+        return false;
+    }
+    let bits = if left_v4 { 32u32 } else { 128u32 };
+    let prefix = left_prefix.min(right_prefix) as u32;
+    let mask = if prefix == 0 {
+        0
+    } else {
+        let all = if bits == 128 {
+            u128::MAX
+        } else {
+            (1u128 << bits) - 1
+        };
+        let host_bits = bits - prefix;
+        let host = (1u128 << host_bits) - 1;
+        all ^ host
+    };
+    (left_addr & mask) == (right_addr & mask)
+}
+
+/// Validate Calico-specific fields before a dry-run request is sent.
+fn validate_calico_object(kind: EditableKind, object: &Value) -> Result<()> {
+    if !kind.is_calico() {
+        return Ok(());
+    }
+    let spec = &object["spec"];
+    match kind {
+        EditableKind::IpPool => {
+            let cidr = spec["cidr"]
+                .as_str()
+                .ok_or_else(|| Error::InvalidResource("IPPool spec.cidr is required".into()))?;
+            let (is_v4, _, prefix) = parse_cidr(cidr).ok_or_else(|| {
+                Error::InvalidResource(format!("Invalid IPPool spec.cidr: {cidr}"))
+            })?;
+            if let Some(block_size) = spec.get("blockSize")
+                && !block_size.is_null()
+            {
+                let block_size = block_size.as_i64().ok_or_else(|| {
+                    Error::InvalidResource("IPPool spec.blockSize must be an integer".into())
+                })?;
+                let (min, max) = if is_v4 { (20, 32) } else { (116, 128) };
+                if block_size < min || block_size > max || (block_size as u8) < prefix {
+                    return Err(Error::InvalidResource(format!(
+                        "IPPool spec.blockSize {block_size} is invalid for {cidr} (expected {min}..={max} and >= prefix /{prefix})"
+                    )));
+                }
+            }
+        }
+        EditableKind::BgpConfiguration | EditableKind::BgpPeer => {
+            if let Some(asn) = spec.get("asNumber")
+                && !asn.is_null()
+            {
+                let asn = asn.as_i64().ok_or_else(|| {
+                    Error::InvalidResource("BGP spec.asNumber must be an integer".into())
+                })?;
+                if !(1..=4_294_967_295).contains(&asn) {
+                    return Err(Error::InvalidResource(format!(
+                        "BGP spec.asNumber {asn} is outside 1..=4294967295"
+                    )));
+                }
+            }
+            if kind == EditableKind::BgpPeer
+                && let Some(peer_ip) = spec.get("peerIP")
+                && !peer_ip.is_null()
+            {
+                let peer_ip = peer_ip.as_str().ok_or_else(|| {
+                    Error::InvalidResource("BGPPeer spec.peerIP must be an IP address".into())
+                })?;
+                if peer_ip.parse::<std::net::IpAddr>().is_err() {
+                    return Err(Error::InvalidResource(format!(
+                        "Invalid BGPPeer spec.peerIP: {peer_ip}"
+                    )));
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Validate a manifest before the UI dispatches a dry-run request.
+pub fn validate_manifest_yaml(kind: EditableKind, namespace: &str, yaml: &str) -> Result<()> {
+    let (_, object) = parse_manifest_create(kind, namespace, yaml)?;
+    validate_calico_object(kind, &object)
+}
+
+fn calico_warnings(kind: EditableKind, name: &str) -> Vec<String> {
+    match kind {
+        EditableKind::IpPool if name.starts_with("default-") => vec![
+            "Default IP pool: changing it can affect pod IP allocation and routing cluster-wide."
+                .into(),
+        ],
+        EditableKind::IpPool => vec![
+            "IP pool changes can affect pod IP allocation, routing and existing IPAM blocks."
+                .into(),
+        ],
+        EditableKind::GlobalNetworkPolicy | EditableKind::StagedGlobalNetworkPolicy => vec![
+            "Global network policy applies cluster-wide across all namespaces and host endpoints. Review selectors and rule order carefully."
+                .into(),
+        ],
+        EditableKind::BgpConfiguration | EditableKind::BgpPeer => vec![
+            "BGP changes can disrupt node-to-node routing and peer sessions. Verify AS numbers, peer IPs and mesh settings."
+                .into(),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+fn calico_delete_warnings(kind: EditableKind, name: &str) -> Vec<String> {
+    match kind {
+        EditableKind::IpPool if name.starts_with("default-") => vec![
+            "Deleting the default IP pool can stop new pod IP allocation and disrupt existing workloads."
+                .into(),
+        ],
+        EditableKind::IpPool => vec![
+            "Deleting an IP pool can break IPAM for pods using its addresses or orphan its IPAM blocks."
+                .into(),
+        ],
+        EditableKind::GlobalNetworkPolicy | EditableKind::StagedGlobalNetworkPolicy => vec![
+            "Deleting a global policy removes cluster-wide ingress/egress enforcement immediately."
+                .into(),
+        ],
+        EditableKind::BgpConfiguration | EditableKind::BgpPeer => vec![
+            "Deleting BGP configuration can interrupt routing and active BGP sessions.".into(),
+        ],
+        EditableKind::Tier => vec![
+            "Deleting a tier can remove or break policies associated with that tier.".into(),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+fn collect_change_paths(value: &Value, prefix: &str, out: &mut Vec<String>) {
+    if let Some(map) = value.as_object() {
+        if map.is_empty() {
+            if !prefix.is_empty() {
+                out.push(prefix.to_owned());
+            }
+            return;
+        }
+        for (key, child) in map {
+            let path = if prefix.is_empty() {
+                key.clone()
+            } else {
+                format!("{prefix}.{key}")
+            };
+            if child.is_object() {
+                collect_change_paths(child, &path, out);
+            } else if child.is_null() {
+                out.push(format!("remove {path}"));
+            } else {
+                out.push(path);
+            }
+        }
+    } else if !prefix.is_empty() {
+        out.push(prefix.to_owned());
+    }
+}
+
+fn change_impact(
+    kind: EditableKind,
+    namespace: &str,
+    name: &str,
+    change: &Value,
+    creating: bool,
+) -> Vec<String> {
+    let mut fields = Vec::new();
+    for (key, value) in change.as_object().into_iter().flatten() {
+        if matches!(key.as_str(), "metadata" | "apiVersion" | "kind") {
+            continue;
+        }
+        collect_change_paths(value, key, &mut fields);
+    }
+    let mut impact = vec![format!(
+        "{} {} {}",
+        if creating { "Creates" } else { "Updates" },
+        kind.label(),
+        resource_ref(kind, namespace, name)
+    )];
+    if fields.is_empty() {
+        impact.push("No spec or data fields change.".into());
+    } else {
+        let shown = fields.len().min(12);
+        let mut list = fields[..shown].join(", ");
+        if fields.len() > shown {
+            list.push_str(&format!(" … (+{} more)", fields.len() - shown));
+        }
+        impact.push(format!("Fields: {list}"));
+    }
+    impact
 }
 
 fn api_error(kind: EditableKind, error: kube::Error) -> Error {
@@ -1169,6 +1453,23 @@ spec:
             .await
             .unwrap();
         assert!(review.diff.contains("+  blockSize: 27"));
+        assert!(!review.warnings.is_empty());
+        assert!(
+            review
+                .impact
+                .iter()
+                .any(|line| line.contains("Updates IPPool default")),
+            "{:?}",
+            review.impact
+        );
+        assert!(
+            review
+                .impact
+                .iter()
+                .any(|line| line.contains("spec.blockSize")),
+            "{:?}",
+            review.impact
+        );
         let applied = kube.apply_manifest_edit(review).await.unwrap();
         assert_eq!(applied.kind, EditableKind::IpPool);
         assert_eq!(applied.namespace, "");
@@ -1308,5 +1609,156 @@ spec:
         ));
         let builtin = api_error(EditableKind::ConfigMap, status(404, "NotFound"));
         assert!(matches!(builtin, Error::KubeClient(_)));
+    }
+
+    #[test]
+    fn calico_guardrail_validation_rejects_invalid_fields() {
+        let pool = |cidr: &str, block_size: &str| {
+            format!(
+                "apiVersion: projectcalico.org/v3\nkind: IPPool\nmetadata:\n  name: demo\nspec:\n  cidr: {cidr}\n  blockSize: {block_size}\n"
+            )
+        };
+        for valid in [pool("10.0.0.0/16", "26"), pool("fd00::/64", "122")] {
+            validate_manifest_yaml(EditableKind::IpPool, "", &valid).unwrap();
+        }
+        for invalid in [
+            pool("10.0.0.0/16", "18"),
+            pool("10.0.0.0/16", "40"),
+            pool("not-a-cidr", "26"),
+            pool("10.0.0.0/28", "24"),
+            "apiVersion: projectcalico.org/v3\nkind: IPPool\nmetadata:\n  name: demo\nspec:\n  blockSize: 26\n".into(),
+        ] {
+            assert!(
+                validate_manifest_yaml(EditableKind::IpPool, "", &invalid).is_err(),
+                "{invalid}"
+            );
+        }
+        let bgp = |fields: &str| {
+            format!(
+                "apiVersion: projectcalico.org/v3\nkind: BGPConfiguration\nmetadata:\n  name: default\nspec:\n{fields}"
+            )
+        };
+        validate_manifest_yaml(
+            EditableKind::BgpConfiguration,
+            "",
+            &bgp("  asNumber: 64512\n"),
+        )
+        .unwrap();
+        for invalid in [
+            bgp("  asNumber: 0\n"),
+            bgp("  asNumber: 4294967296\n"),
+            bgp("  asNumber: fast\n"),
+        ] {
+            assert!(
+                validate_manifest_yaml(EditableKind::BgpConfiguration, "", &invalid).is_err(),
+                "{invalid}"
+            );
+        }
+        let peer = |ip: &str| {
+            format!(
+                "apiVersion: projectcalico.org/v3\nkind: BGPPeer\nmetadata:\n  name: rack-1\nspec:\n  peerIP: {ip}\n  asNumber: 64512\n"
+            )
+        };
+        validate_manifest_yaml(EditableKind::BgpPeer, "", &peer("192.0.2.10")).unwrap();
+        validate_manifest_yaml(EditableKind::BgpPeer, "", &peer("2001:db8::1")).unwrap();
+        assert!(validate_manifest_yaml(EditableKind::BgpPeer, "", &peer("not-an-ip")).is_err());
+    }
+
+    #[test]
+    fn cidr_overlap_handles_ipv4_and_ipv6() {
+        assert!(cidr_overlaps("10.0.0.0/16", "10.0.1.0/24"));
+        assert!(cidr_overlaps("10.0.1.0/24", "10.0.0.0/16"));
+        assert!(!cidr_overlaps("10.0.0.0/16", "10.1.0.0/16"));
+        assert!(cidr_overlaps("fd00::/64", "fd00::1/128"));
+        assert!(!cidr_overlaps("fd00::/64", "fd00:0:0:1::/64"));
+        assert!(!cidr_overlaps("fd00::/64", "fe00::/64"));
+        assert!(!cidr_overlaps("10.0.0.0/16", "fd00::/64"));
+        assert!(!cidr_overlaps("bogus", "10.0.0.0/16"));
+    }
+
+    #[tokio::test]
+    async fn calico_delete_preview_runs_server_side_dry_run() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = kube::Client::try_from(kube::Config::new(url.parse().unwrap())).unwrap();
+        let kube = KubeClient::from_client(client);
+        let server = tokio::spawn(async move {
+            for step in 0..2 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(socket);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                if step == 0 {
+                    assert!(line.starts_with("GET /apis/projectcalico.org/v3/ippools/default"));
+                } else {
+                    assert!(
+                        line.starts_with("DELETE /apis/projectcalico.org/v3/ippools/default"),
+                        "{line}"
+                    );
+                }
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(size) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = size.trim().parse().unwrap();
+                    }
+                }
+                if step == 1 {
+                    use tokio::io::AsyncReadExt;
+                    let mut body = vec![0; length];
+                    stream.read_exact(&mut body).await.unwrap();
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(&body).unwrap()["dryRun"],
+                        json!(["All"])
+                    );
+                }
+                let body = if step == 0 {
+                    json!({
+                        "apiVersion": "projectcalico.org/v3",
+                        "kind": "IPPool",
+                        "metadata": {"name": "default", "resourceVersion": "7"},
+                        "spec": {"cidr": "10.244.0.0/16", "blockSize": 26}
+                    })
+                    .to_string()
+                } else {
+                    json!({
+                        "apiVersion": "v1",
+                        "kind": "Status",
+                        "metadata": {},
+                        "status": "Success",
+                        "code": 200
+                    })
+                    .to_string()
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                stream
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        let preview = kube
+            .preview_delete_resource(EditableKind::IpPool, "", "default")
+            .await
+            .unwrap();
+        assert!(preview.yaml.contains("kind: IPPool"));
+        assert!(preview.yaml.contains("10.244.0.0/16"));
+        assert!(!preview.warnings.is_empty());
+        assert!(
+            preview
+                .impact
+                .iter()
+                .any(|line| line.contains("Deletes IPPool default"))
+        );
+        server.await.unwrap();
     }
 }

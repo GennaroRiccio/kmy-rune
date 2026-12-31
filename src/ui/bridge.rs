@@ -23,7 +23,7 @@ use crate::kube_client::{
     events::EventSummary,
     gateway::{GatewaySummary, HttpRouteSummary},
     logs::LogLine,
-    manifest::resource_ref,
+    manifest::{ManifestDeletePreview, resource_ref},
     namespaces::NamespaceDetail,
     namespaces::NamespaceSummary,
     networking::{EndpointSummary, IngressSummary},
@@ -113,6 +113,10 @@ pub enum Update {
     },
     ManifestEditApplied {
         request: u64,
+    },
+    DeletePreviewResult {
+        request: u64,
+        result: Result<ManifestDeletePreview, String>,
     },
     LogLines(Vec<LogLine>),
     LogStreamEnded,
@@ -528,6 +532,22 @@ async fn handle_command(
                 .preview_manifest_create(kind, &namespace, &yaml)
                 .await;
             send_update(Update::ManifestEditResult {
+                request,
+                result: result.map_err(|e| e.to_string()),
+            });
+            return Ok(String::new());
+        }
+        UiEvent::PreviewDeleteResource {
+            request,
+            kind,
+            namespace,
+            name,
+        } => {
+            let result = backend
+                .kube
+                .preview_delete_resource(kind, &namespace, &name)
+                .await;
+            send_update(Update::DeletePreviewResult {
                 request,
                 result: result.map_err(|e| e.to_string()),
             });

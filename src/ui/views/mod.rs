@@ -65,6 +65,7 @@ pub fn root_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     for overlay in pods::action_menu(s)
         .into_iter()
         .chain(confirm_overlays(s, &t))
+        .chain(delete_preview_overlays(s, &t))
     {
         root = root.child(overlay);
     }
@@ -231,6 +232,7 @@ fn top_bar(s: &AppState, t: &tok::Theme) -> El {
                 .on_press(|st: &mut AppState| {
                     if st.deploy_dialog.is_some()
                         || st.manifest_editor.is_some()
+                        || st.delete_preview.is_some()
                         || st.file_dialog.is_some()
                         || st.ns_create_open
                     {
@@ -671,6 +673,154 @@ fn confirm_overlays(s: &AppState, t: &tok::Theme) -> Vec<El> {
                 .transition_motion(tok::motion::POP, tok::motion::POP_EXIT),
         );
     }
+    layer
+}
+
+/// Kit dialog reviewing a Calico delete dry-run before the real delete.
+fn delete_preview_overlays(s: &AppState, t: &tok::Theme) -> Vec<El> {
+    let Some(state) = s.delete_preview.as_ref() else {
+        return Vec::new();
+    };
+    let kit = rune_theme_opencode::kit(s.dark);
+    let reference =
+        crate::kube_client::manifest::resource_ref(state.kind, &state.namespace, &state.name);
+    let mut body = col().w_full().gap(tok::space::S2);
+
+    if state.loading {
+        body = body.child(text("Running delete dry-run…").color(t.text_secondary));
+        body = body.child(
+            row()
+                .w_full()
+                .gap(tok::space::S2)
+                .items_center()
+                .child(el().grow(1.0))
+                .child(button("Cancel", t).key("cancel-delete-preview").on_press(
+                    |st: &mut AppState| {
+                        st.delete_preview = None;
+                    },
+                )),
+        );
+    } else if let Some(error) = &state.error {
+        body = body.child(
+            text(error.clone())
+                .color(theme::bad())
+                .w_full()
+                .wrap_anywhere(),
+        );
+        body = body.child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(tok::space::S2)
+                .child(el().grow(1.0))
+                .child(button("Close", t).key("cancel-delete-preview").on_press(
+                    |st: &mut AppState| {
+                        st.delete_preview = None;
+                    },
+                )),
+        );
+    } else if let Some(preview) = &state.preview {
+        body = body.child(
+            col()
+                .w_full()
+                .gap(tok::space::S1)
+                .key("delete-impact-summary")
+                .children(preview.impact.iter().map(|line| {
+                    text(line.clone())
+                        .font(type_::LABEL)
+                        .color(t.text_secondary)
+                        .w_full()
+                        .wrap_anywhere()
+                })),
+        );
+        if !preview.warnings.is_empty() {
+            let mut warnings = col()
+                .w_full()
+                .gap(tok::space::S1)
+                .padding(tok::space::S3)
+                .radius(tok::radius::SM)
+                .fill(t.card)
+                .border(1.0, theme::warn())
+                .key("delete-risk-warnings")
+                .child(
+                    text("Risk warnings")
+                        .font(type_::SECTION)
+                        .color(theme::warn()),
+                );
+            for warning in &preview.warnings {
+                warnings = warnings.child(
+                    text(warning.clone())
+                        .font(type_::LABEL)
+                        .color(t.text)
+                        .w_full()
+                        .wrap_anywhere(),
+                );
+            }
+            body = body.child(warnings);
+        }
+        let mut removed = String::new();
+        for line in preview.yaml.lines() {
+            removed.push('-');
+            removed.push_str(line);
+            removed.push('\n');
+        }
+        let removed_view = manifest::diff_lines(
+            col()
+                .w_full()
+                .max_h(260.0)
+                .padding(tok::space::S2)
+                .radius(tok::radius::SM)
+                .fill(t.control_track)
+                .scroll(rune::ScrollSpec::default()),
+            &removed,
+            t,
+        );
+        body = body.child(removed_view);
+        body = body.child(
+            row()
+                .w_full()
+                .gap(tok::space::S2)
+                .items_center()
+                .child(el().grow(1.0))
+                .child(
+                    button("Confirm delete", t)
+                        .key("confirm-delete-preview")
+                        .on_press(|st: &mut AppState| {
+                            if let Some(dialog) = st.delete_preview.take()
+                                && let Some(preview) = dialog.preview
+                            {
+                                st.dispatch(super::state::UiEvent::DeleteResource {
+                                    kind: preview.kind,
+                                    namespace: preview.namespace,
+                                    name: preview.name,
+                                });
+                            }
+                        }),
+                )
+                .child(button("Cancel", t).key("cancel-delete-preview").on_press(
+                    |st: &mut AppState| {
+                        st.delete_preview = None;
+                    },
+                )),
+        );
+    }
+
+    let mut layer = Vec::new();
+    rune_kit::Dialog::new(
+        "delete-preview-dialog",
+        format!("Review delete {} {reference}", state.kind.label()),
+    )
+    .open(true)
+    .description(
+        "Server-side dry-run completed. Review the impact and removed object before confirming.",
+    )
+    .width(760.0)
+    .fit()
+    .on_close(|st: &mut AppState| {
+        st.delete_preview = None;
+    })
+    .child(body)
+    .build(kit, &mut layer);
     layer
 }
 

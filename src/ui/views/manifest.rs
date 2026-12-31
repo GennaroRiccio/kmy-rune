@@ -132,25 +132,77 @@ pub(super) fn view(editor: &ManifestEditorState, t: &tok::Theme) -> El {
             }
         }));
     } else if let Some(preview) = &editor.preview {
+        if !preview.impact.is_empty() {
+            let mut summary = col().w_full().gap(tok::space::S1).key("impact-summary");
+            for line in &preview.impact {
+                summary = summary.child(
+                    text(line.clone())
+                        .font(type_::LABEL)
+                        .color(t.text_secondary)
+                        .w_full()
+                        .wrap_anywhere(),
+                );
+            }
+            view = view.child(summary);
+        }
+        if !preview.warnings.is_empty() {
+            let mut warnings = col()
+                .w_full()
+                .gap(tok::space::S1)
+                .padding(tok::space::S3)
+                .radius(tok::radius::SM)
+                .fill(t.card)
+                .border(1.0, theme::warn())
+                .key("risk-warnings")
+                .child(
+                    text("Risk warnings")
+                        .font(type_::SECTION)
+                        .color(theme::warn()),
+                );
+            for warning in &preview.warnings {
+                warnings = warnings.child(
+                    text(warning.clone())
+                        .font(type_::LABEL)
+                        .color(t.text)
+                        .w_full()
+                        .wrap_anywhere(),
+                );
+            }
+            view = view.child(warnings);
+        }
         if preview.diff.is_empty() {
             view = view.child(empty("No changes.", t));
         } else {
             view = view.child(diff_view(&preview.diff, t));
-            actions = actions.child(button("Confirm apply", t).key("confirm-apply").on_press(
-                |st: &mut AppState| {
-                    if let Some(e) = &mut st.manifest_editor
-                        && let Some(preview) = e.preview.take()
-                    {
-                        e.busy = true;
-                        let request = e.request;
-                        st.dispatch(UiEvent::ApplyManifestEdit { request, preview });
-                    }
-                },
-            ));
+            if preview.warnings.is_empty() || editor.acknowledged {
+                actions = actions.child(button("Confirm apply", t).key("confirm-apply").on_press(
+                    |st: &mut AppState| {
+                        if let Some(e) = &mut st.manifest_editor
+                            && let Some(preview) = e.preview.take()
+                        {
+                            e.busy = true;
+                            let request = e.request;
+                            st.dispatch(UiEvent::ApplyManifestEdit { request, preview });
+                        }
+                    },
+                ));
+            }
+        }
+        if !preview.warnings.is_empty() && !editor.acknowledged {
+            actions = actions.child(
+                button("I understand the risks", t)
+                    .key("ack-risk")
+                    .on_press(|st: &mut AppState| {
+                        if let Some(e) = &mut st.manifest_editor {
+                            e.acknowledged = true;
+                        }
+                    }),
+            );
         }
         actions = actions.child(button("Edit", t).on_press(|st: &mut AppState| {
             if let Some(e) = &mut st.manifest_editor {
                 e.preview = None;
+                e.acknowledged = false;
             }
         }));
     } else {
@@ -175,9 +227,13 @@ pub(super) fn view(editor: &ManifestEditorState, t: &tok::Theme) -> El {
         ));
         actions = actions.child(button("Validate & dry-run", t).key("dry-run").on_press(
             |st: &mut AppState| {
-                if let Some(e) = &mut st.manifest_editor
-                    && !e.busy
-                {
+                if st.manifest_editor.as_ref().is_none_or(|editor| editor.busy) {
+                    return;
+                }
+                if !st.validate_manifest_editor_input() {
+                    return;
+                }
+                if let Some(e) = &mut st.manifest_editor {
                     if e.creating {
                         e.busy = true;
                         e.error = None;

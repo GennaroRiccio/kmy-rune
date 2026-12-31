@@ -27,7 +27,9 @@ use crate::{
         events::{EventSummary, EventType},
         gateway::{GatewaySummary, HttpRouteSummary},
         logs::LogLine,
-        manifest::{EditableKind, ManifestEditPreview, Snapshot, create_template},
+        manifest::{
+            EditableKind, ManifestDeletePreview, ManifestEditPreview, Snapshot, create_template,
+        },
         namespaces::{NamespaceDetail, NamespaceSummary},
         networking::{EndpointSummary, IngressBackend, IngressSummary},
         networkpolicies::NetworkPolicySummary,
@@ -321,6 +323,9 @@ pub struct AppState {
     /// Open manifest editor for an existing manifest or a new resource.
     pub manifest_editor: Option<ManifestEditorState>,
     manifest_request: u64,
+    /// Open delete dry-run preview for a Calico resource.
+    pub delete_preview: Option<DeletePreviewState>,
+    delete_preview_request: u64,
     /// Open "read file from container" dialog.
     pub file_dialog: Option<FileDialogState>,
     /// Path typed in that dialog; kept outside it so the text input never
@@ -489,6 +494,20 @@ pub struct ManifestEditorState {
     pub busy: bool,
     pub yaml_text: TextEdit,
     pub preview: Option<ManifestEditPreview>,
+    /// True once the operator acknowledged preview warnings.
+    pub acknowledged: bool,
+    pub error: Option<String>,
+}
+
+/// State for the Calico delete dry-run review overlay.
+#[derive(Debug, Clone)]
+pub struct DeletePreviewState {
+    pub kind: EditableKind,
+    pub namespace: String,
+    pub name: String,
+    pub request: u64,
+    pub loading: bool,
+    pub preview: Option<ManifestDeletePreview>,
     pub error: Option<String>,
 }
 
@@ -510,6 +529,7 @@ impl ManifestEditorState {
             busy: false,
             yaml_text: TextEdit::default(),
             preview: None,
+            acknowledged: false,
             error: None,
         }
     }
@@ -528,6 +548,7 @@ impl ManifestEditorState {
             busy: false,
             yaml_text: TextEdit::new(yaml),
             preview: None,
+            acknowledged: false,
             error: None,
         }
     }
@@ -700,6 +721,12 @@ pub enum UiEvent {
         request: u64,
         preview: ManifestEditPreview,
     },
+    PreviewDeleteResource {
+        request: u64,
+        kind: EditableKind,
+        namespace: String,
+        name: String,
+    },
     StreamLogs {
         namespace: String,
         pod: String,
@@ -815,6 +842,8 @@ impl AppState {
             deploy_dialog: None,
             manifest_editor: None,
             manifest_request: 0,
+            delete_preview: None,
+            delete_preview_request: 0,
             file_dialog: None,
             file_path_edit: TextEdit::default(),
             confirm_dialog: None,
@@ -1054,6 +1083,7 @@ impl AppState {
                     && editor.request == request
                 {
                     editor.busy = false;
+                    editor.acknowledged = false;
                     match result {
                         Ok(preview) => {
                             editor.preview = Some(preview);
@@ -1062,6 +1092,53 @@ impl AppState {
                         Err(message) => {
                             editor.preview = None;
                             editor.error = Some(message);
+                        }
+                    }
+                }
+            }
+            Update::DeletePreviewResult { request, result } => {
+                if let Some(dialog) = &mut self.delete_preview
+                    && dialog.request == request
+                {
+                    dialog.loading = false;
+                    match result {
+                        Ok(mut preview) => {
+                            if preview.kind == EditableKind::IpPool
+                                && let Some(snapshot) = &self.calico
+                            {
+                                let pool_cidr = snapshot
+                                    .pools
+                                    .iter()
+                                    .find(|pool| pool.name == preview.name)
+                                    .map(|pool| pool.cidr.clone());
+                                if let Some(pool_cidr) = pool_cidr {
+                                    let blocks: Vec<_> = snapshot
+                                        .ipam_blocks
+                                        .iter()
+                                        .filter(|block| {
+                                            crate::kube_client::manifest::cidr_overlaps(
+                                                &block.cidr,
+                                                &pool_cidr,
+                                            )
+                                        })
+                                        .collect();
+                                    if !blocks.is_empty() {
+                                        let allocated: usize =
+                                            blocks.iter().map(|block| block.allocated).sum();
+                                        preview.warnings.push(format!(
+                                            "Pool has {} IPAM block(s) with {} allocated address(es); deleting it may strand pod IPs.",
+                                            blocks.len(),
+                                            allocated
+                                        ));
+                                    }
+                                }
+                            }
+                            dialog.preview = Some(preview);
+                            dialog.error = None;
+                        }
+                        Err(message) => {
+                            dialog.preview = None;
+                            dialog.error = Some(message);
                         }
                     }
                 }
@@ -1164,6 +1241,7 @@ impl AppState {
             || self.confirm_dialog.is_some()
             || self.deploy_dialog.is_some()
             || self.manifest_editor.is_some()
+            || self.delete_preview.is_some()
             || self.file_dialog.is_some()
             || self.ns_create_open
         {
@@ -1186,6 +1264,48 @@ impl AppState {
             return;
         }
         let _ = self.cmd_tx.send(event);
+    }
+
+    /// Validate the YAML buffer and Calico-specific cross-resource constraints.
+    pub(crate) fn validate_manifest_editor_input(&mut self) -> bool {
+        let Some((kind, namespace, name, yaml)) = self.manifest_editor.as_ref().map(|e| {
+            (
+                e.kind,
+                e.namespace.clone(),
+                e.name.clone(),
+                e.yaml_text.text.clone(),
+            )
+        }) else {
+            return false;
+        };
+        if !kind.is_calico() {
+            return true;
+        }
+        let validation =
+            crate::kube_client::manifest::validate_manifest_yaml(kind, &namespace, &yaml);
+        if let Err(error) = validation {
+            if let Some(editor) = &mut self.manifest_editor {
+                editor.error = Some(error.to_string());
+            }
+            return false;
+        }
+        if kind == EditableKind::IpPool
+            && let Ok(object) = serde_yaml::from_str::<serde_json::Value>(&yaml)
+            && let Some(cidr) = object.pointer("/spec/cidr").and_then(|v| v.as_str())
+            && let Some(snapshot) = &self.calico
+            && let Some(conflict) = snapshot.pools.iter().find(|pool| {
+                pool.name != name && crate::kube_client::manifest::cidr_overlaps(cidr, &pool.cidr)
+            })
+        {
+            if let Some(editor) = &mut self.manifest_editor {
+                editor.error = Some(format!(
+                    "IPPool CIDR {cidr} overlaps existing pool {} ({})",
+                    conflict.name, conflict.cidr
+                ));
+            }
+            return false;
+        }
+        true
     }
 
     pub(crate) fn edit_manifest(&mut self, kind: EditableKind, namespace: &str, name: &str) {
@@ -1229,6 +1349,26 @@ impl AppState {
         }
         if !kind.supports_delete() {
             self.push_toast(false, format!("Deleting {} is not supported", kind.label()));
+            return;
+        }
+        if kind.is_calico() {
+            self.delete_preview_request += 1;
+            let request = self.delete_preview_request;
+            self.delete_preview = Some(DeletePreviewState {
+                kind,
+                namespace: namespace.into(),
+                name: name.into(),
+                request,
+                loading: true,
+                preview: None,
+                error: None,
+            });
+            self.dispatch(UiEvent::PreviewDeleteResource {
+                request,
+                kind,
+                namespace: namespace.into(),
+                name: name.into(),
+            });
             return;
         }
         self.confirm_dialog = Some(ConfirmDialogState {
@@ -2358,6 +2498,7 @@ pub(crate) fn global_key(st: &mut AppState, ev: &rune::KeyEvent, _tx: &mut rune:
     {
         if st.deploy_dialog.is_some()
             || st.manifest_editor.is_some()
+            || st.delete_preview.is_some()
             || st.file_dialog.is_some()
             || st.confirm_dialog.is_some()
         {
@@ -4063,24 +4204,38 @@ mod tests {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.0);
-        let dialog = rt
-            .state
-            .confirm_dialog
-            .as_ref()
-            .expect("delete confirmation");
-        assert!(
-            dialog
-                .message
-                .contains("Delete GlobalNetworkPolicy allow-web?")
-        );
-        assert!(!dialog.message.contains(" /"));
+        let dialog = rt.state.delete_preview.as_ref().expect("delete preview");
+        assert!(dialog.loading);
+        let request = dialog.request;
         assert!(matches!(
-            &dialog.action,
-            ConfirmAction::DeleteResource { kind: EditableKind::GlobalNetworkPolicy, namespace, name }
+            commands.try_recv().unwrap(),
+            UiEvent::PreviewDeleteResource { kind: EditableKind::GlobalNetworkPolicy, namespace, name, .. }
                 if namespace.is_empty() && name == "allow-web"
         ));
-        rt.update(|st, _| st.confirm_dialog = None);
+        rt.update(|st, _| {
+            st.apply(Update::DeletePreviewResult {
+                request,
+                result: Ok(ManifestDeletePreview {
+                    kind: EditableKind::GlobalNetworkPolicy,
+                    namespace: String::new(),
+                    name: "allow-web".into(),
+                    yaml: "apiVersion: projectcalico.org/v3\nkind: GlobalNetworkPolicy\nmetadata:\n  name: allow-web\n".into(),
+                    warnings: vec!["Deleting a global policy removes enforcement.".into()],
+                    impact: vec!["Deletes GlobalNetworkPolicy allow-web".into()],
+                }),
+            });
+        });
+        rt.frame(0.3);
+        let (x, y) = rt.find("confirm-delete-preview").expect("confirm delete");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
         rt.frame(0.0);
+        assert!(rt.state.delete_preview.is_none());
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            UiEvent::DeleteResource { kind: EditableKind::GlobalNetworkPolicy, namespace, name }
+                if namespace.is_empty() && name == "allow-web"
+        ));
 
         assert!(rt.find("calico-resource-Tier:cluster/security").is_some());
         let (x, y) = rt.find("edit-Tier:security").expect("edit Tier action");
@@ -4142,6 +4297,146 @@ mod tests {
             st.confirm_delete_resource(EditableKind::Tier, "", "security");
             assert!(st.confirm_dialog.is_none());
         });
+    }
+
+    #[test]
+    fn calico_pool_delete_preview_merges_ipam_usage_warning() {
+        let mut state = test_state();
+        state.apply(Update::Calico(Some(calico_snapshot())));
+        state.confirm_delete_resource(EditableKind::IpPool, "", "default-ipv4-ippool");
+        let dialog = state.delete_preview.as_ref().expect("delete preview");
+        assert!(dialog.loading);
+        let request = dialog.request;
+        state.apply(Update::DeletePreviewResult {
+            request,
+            result: Ok(ManifestDeletePreview {
+                kind: EditableKind::IpPool,
+                namespace: String::new(),
+                name: "default-ipv4-ippool".into(),
+                yaml: "apiVersion: projectcalico.org/v3\nkind: IPPool\nmetadata:\n  name: default-ipv4-ippool\n".into(),
+                warnings: vec!["Deleting an IP pool can break IPAM.".into()],
+                impact: vec!["Deletes IPPool default-ipv4-ippool".into()],
+            }),
+        });
+        let dialog = state.delete_preview.as_ref().expect("delete preview");
+        assert!(!dialog.loading);
+        let preview = dialog.preview.as_ref().expect("preview");
+        assert!(
+            preview
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("1 IPAM block(s)")
+                    && warning.contains("2 allocated")),
+            "{:?}",
+            preview.warnings
+        );
+    }
+
+    #[test]
+    fn calico_risky_edit_requires_acknowledgment_before_apply() {
+        let (mut state, mut commands) = test_state_with_commands();
+        state.apply(Update::Calico(Some(calico_snapshot())));
+        state.edit_manifest(EditableKind::IpPool, "", "default-ipv4-ippool");
+        let request = state.manifest_request;
+        let _ = commands.try_recv();
+        let yaml = "apiVersion: projectcalico.org/v3\nkind: IPPool\nmetadata:\n  name: default-ipv4-ippool\n  resourceVersion: \"7\"\nspec:\n  cidr: 10.244.0.0/16\n  blockSize: 26\n";
+        state.apply(Update::ManifestForEdit {
+            request,
+            result: Ok(Snapshot {
+                yaml: yaml.into(),
+                version: "7".into(),
+            }),
+        });
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::ui::views::root_view,
+            (1400.0, 1200.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.3);
+        let (x, y) = rt.find("dry-run").expect("dry-run button");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            UiEvent::PreviewManifestEdit { request: r, .. } if r == request
+        ));
+        rt.update(|st, _| {
+            let mut preview = ManifestEditPreview::for_test(
+                EditableKind::IpPool,
+                "",
+                "default-ipv4-ippool",
+                "--- live\n+++ dry-run\n@@\n-  blockSize: 26\n+  blockSize: 27\n",
+            );
+            preview
+                .warnings
+                .push("Default IP pool: changing it can affect routing.".into());
+            preview
+                .impact
+                .push("Updates IPPool default-ipv4-ippool".into());
+            st.apply(Update::ManifestEditResult {
+                request,
+                result: Ok(preview),
+            });
+        });
+        rt.frame(0.3);
+        assert!(rt.find("risk-warnings").is_some());
+        assert!(rt.find("impact-summary").is_some());
+        assert!(rt.find("confirm-apply").is_none());
+        let (x, y) = rt.find("ack-risk").expect("ack button");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.3);
+        assert!(rt.find("confirm-apply").is_some());
+        assert!(rt.find("ack-risk").is_none());
+    }
+
+    #[test]
+    fn calico_editor_validates_fields_and_cross_pool_overlap() {
+        let mut state = test_state();
+        state.apply(Update::Calico(Some(calico_snapshot())));
+        state.edit_manifest(EditableKind::IpPool, "", "other");
+        let request = state.manifest_request;
+        let bad_block = "apiVersion: projectcalico.org/v3\nkind: IPPool\nmetadata:\n  name: other\nspec:\n  cidr: 10.99.0.0/16\n  blockSize: 40\n";
+        state.apply(Update::ManifestForEdit {
+            request,
+            result: Ok(Snapshot {
+                yaml: bad_block.into(),
+                version: "1".into(),
+            }),
+        });
+        assert!(!state.validate_manifest_editor_input());
+        assert!(
+            state
+                .manifest_editor
+                .as_ref()
+                .unwrap()
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("blockSize")
+        );
+        let overlap = "apiVersion: projectcalico.org/v3\nkind: IPPool\nmetadata:\n  name: other\nspec:\n  cidr: 10.244.0.0/16\n  blockSize: 26\n";
+        state.apply(Update::ManifestForEdit {
+            request,
+            result: Ok(Snapshot {
+                yaml: overlap.into(),
+                version: "1".into(),
+            }),
+        });
+        assert!(!state.validate_manifest_editor_input());
+        assert!(
+            state
+                .manifest_editor
+                .as_ref()
+                .unwrap()
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("overlaps existing pool default-ipv4-ippool")
+        );
     }
 
     fn cmap(name: &str, ns: &str, keys: &[&str]) -> ConfigMapSummary {
