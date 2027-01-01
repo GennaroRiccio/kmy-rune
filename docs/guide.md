@@ -1,0 +1,162 @@
+# kmy-rune user guide
+
+[Back to the README](../README.md) · [Operations](#operations) · [Permissions](#required-cluster-permissions) · [Configuration](#configuration)
+
+## Operations
+
+### Creating, editing and deleting resources
+
+For **Pods** and **Services**, click a row and select **Manifest → Edit manifest**.
+For **ConfigMaps, Secrets, StatefulSets, DaemonSets, Jobs and CronJobs**, use the Actions column to edit or delete a row, and the **Create …** button in the table header to add a new object.
+
+To create a resource, edit the template (fill in `metadata.name`, which starts empty) and select **Validate & dry-run**. Kubernetes checks the manifest without saving it; the review shows the full object that will be created. **Confirm apply** creates it with a POST, so a duplicate name fails and never overwrites an existing object. Validation errors leave the draft open.
+
+To edit an existing resource, change the live YAML, select **Validate & dry-run**, review the diff, then choose **Confirm apply**, **Edit** or **Cancel**. The editor sends a JSON merge patch pinned to the resource version read when you opened it. If the object changes meanwhile, copy your draft, cancel and reopen the editor to reconcile it with the latest version. Most Pod spec fields are immutable; edit the owning workload's template for lasting changes to managed Pods. Validation and save errors leave the draft open.
+
+**Delete** asks for confirmation and uses Kubernetes' default propagation policy. Deleting a StatefulSet, DaemonSet, Job or CronJob therefore leaves the handling of owned Pods to Kubernetes' default. Secrets show their values as base64 YAML in the editor; handle that draft as sensitive.
+
+### Applying a Deployment
+
+Select the namespace first (All targets `default`), then open **Deployments → Apply YAML**.
+Paste one or more YAML documents separated by `---` (for example a Deployment and
+its Service), or choose a YAML/JSON file with **Choose file…** / enter a local path
+and press **Load file**. The native file picker auto-loads the selected manifest.
+Loaded files must be UTF-8, non-empty and at most 2 MiB; a UTF-8 BOM is stripped.
+File errors leave the current draft untouched. **Validate & dry-run** parses every
+document, rejects duplicate resources, cluster-scoped resources and objects targeting
+another namespace, then asks Kubernetes to validate each namespaced resource and runs
+server-side apply without persisting it. Review the per-resource diff against the live
+objects. **Edit** discards the preview; **Confirm apply** submits the reviewed patches
+in document order without forcing field ownership. Conflicts require a fresh preview.
+If a later resource fails during apply, the error reports how many resources were
+already applied. The diff omits status and server bookkeeping.
+
+### Pod terminal and port forwarding
+
+Both tools start from a pod:
+
+1. Open **Pods** and click the pod (the row opens the inspector).
+2. Select **Terminal & ports**. The app switches to **Networking → Connections** with that pod as the target and its containers listed.
+3. For a shell, choose a container and press **Open sh** or **Open bash**. The image must contain the chosen shell; distroless and other minimal images have neither. Click the terminal pane to focus it, then type directly; **Ctrl+C** sends an interrupt and **Close** disconnects. Only one terminal session is kept at a time, so close the current one before opening another container.
+4. For port forwarding, enter the **Pod port** and leave **Local (auto)** blank unless you need a specific local port. Press **Forward**. The row in **Connections** shows the `127.0.0.1` address, active clients and any forwarding error; **Stop** closes the listener and all active clients. Use **Choose pod** to return to Pods and retarget.
+
+Leaving **Connections** keeps active sessions running so you can return to them later; use **Close** or **Stop** to end them. Switching clusters clears both the terminal and all forwards.
+
+### Live updates
+
+Each built-in resource list (including ConfigMaps, Secrets, StatefulSets, DaemonSets, Jobs and CronJobs) starts with a snapshot and follows Kubernetes Watch.
+Changes are grouped over 100 ms. When a stream fails, the last snapshot stays
+visible and the app retries with a new list at `ui.refresh_interval_secs`
+(minimum 5 seconds). **Refresh** starts a fresh list immediately. Metrics,
+Gateway API resources, Calico and Cilium summaries and alert evaluation still
+run on the interval.
+
+## Required cluster permissions
+
+Grant access only to the resources and actions you need. `list` and `watch`
+on Secrets can return their contents even when the inventory hides the values.
+Treat `pods/exec` as permission to run commands inside containers.
+
+| Verbs | Resources |
+| --- | --- |
+| `get`, `list` | `pods`, `nodes`, `namespaces`, `deployments`, `services`, `persistentvolumes`, `persistentvolumeclaims`, `events`, `configmaps`, `secrets`, `statefulsets`, `daemonsets`, `jobs`, `cronjobs` |
+| `list` | `replicasets` (`apps`, to identify Pods owned by a Deployment) |
+| `get`, `list` | `ingresses`, `networkpolicies` (`networking.k8s.io`), `endpointslices` (`discovery.k8s.io`), `ingressclasses` (optional) |
+| `get`, `list` | `gateways`, `httproutes` (`gateway.networking.k8s.io`, optional — the tabs stay hidden without them) |
+| `get`, `list` | `ippools`, `ipamblocks`, `blockaffinities`, `networkpolicies`, `globalnetworkpolicies`, `stagednetworkpolicies`, `stagedglobalnetworkpolicies`, `stagedkubernetesnetworkpolicies`, `bgpconfigurations`, `bgppeers`, `hostendpoints`, `networksets`, `globalnetworksets`, `felixconfigurations`, `kubecontrollersconfigurations`, `ipamconfigs`, `ipreservations`, `tiers`, `caliconodestatuses` (`crd.projectcalico.org`) and `installations` (`operator.tigera.io`) — optional read-only overview; `caliconodestatuses` supplies BGP session/peer diagnostics and the Calico tab stays hidden without the core CRDs |
+| `get`, `list` | `ciliumnodes`, `ciliumnetworkpolicies`, `ciliumclusterwidenetworkpolicies`, `ciliumendpoints`, `ciliumidentities`, `ciliumcidrgroups`, `ciliumloadbalancerippools`, `ciliumnodeconfigs` (`cilium.io/v2`), `ciliumpodippools`, `ciliuml2announcementpolicies` (`cilium.io/v2alpha1`) and `configmaps` in `kube-system` (`cilium-config`) — optional read-only Cilium overview; the Cilium tab stays hidden without the core CRDs (`ciliumnodes` / `ciliumnetworkpolicies`), and optional or refused kinds degrade into access warnings |
+| `get`, `list`, `create`, `update`, `patch`, `delete` | `networkpolicies`, `globalnetworkpolicies`, `stagednetworkpolicies`, `stagedglobalnetworkpolicies`, `stagedkubernetesnetworkpolicies`, `ippools`, `bgpconfigurations`, `bgppeers`, `hostendpoints`, `networksets`, `globalnetworksets`, `felixconfigurations`, `kubecontrollersconfigurations`, `ipamconfigs`, `ipreservations`, `tiers` (`projectcalico.org/v3`) — Calico editor, dry-run validation and mutations; never writes to `crd.projectcalico.org`. Discovery of `projectcalico.org/v3` (`get` on the group/version) is required before edits are enabled; 404/403 show an explicit read-only notice |
+| `watch` | `pods`, `nodes`, `namespaces`, `deployments`, `services`, `persistentvolumes`, `persistentvolumeclaims`, `events`, `ingresses`, `networkpolicies`, `endpointslices`, `configmaps`, `secrets`, `statefulsets`, `daemonsets`, `jobs`, `cronjobs` (optional; falls back to listing) |
+| `create` | `namespaces`, `configmaps`, `secrets`, `statefulsets`, `daemonsets`, `jobs`, `cronjobs` |
+| `delete` | `pods`, `namespaces`, `deployments`, `configmaps`, `secrets`, `statefulsets`, `daemonsets`, `jobs`, `cronjobs` |
+| `patch` | `nodes` (cordon/uncordon), `deployments` (scale, restart, dry-run, apply) |
+| `patch` | `pods`, `services`, `configmaps`, `secrets`, `statefulsets`, `daemonsets`, `jobs`, `cronjobs` (manifest dry-run and save) |
+| `get` | `pods/log` (Logs tab), `pods/exec` (terminal and file reading), `pods/portforward` (TCP forwarding) |
+| `create` | `pods/exec`, `pods/portforward` where required by the API server for WebSocket upgrades |
+| `get`, `list` | `metrics.k8s.io` nodes and pods (optional) |
+
+For multi-document apply, grant `get` and `patch` on each target resource.
+Server-side dry-run requires the same authorization as a live request.
+
+### Calico capability and security matrix
+
+| Resource | Read path | Write path | Notes |
+| --- | --- | --- | --- |
+| `installations` (`operator.tigera.io/v1`) | `operator.tigera.io/v1` | none | Operator-managed, read-only; variant and status conditions are shown. |
+| `networkpolicies`, `globalnetworkpolicies`, `stagednetworkpolicies`, `stagedglobalnetworkpolicies`, `stagedkubernetesnetworkpolicies`, `ippools`, `bgpconfigurations`, `bgppeers`, `hostendpoints`, `networksets`, `globalnetworksets`, `felixconfigurations`, `kubecontrollersconfigurations`, `ipamconfigs`, `ipreservations`, `tiers` | `crd.projectcalico.org/v1` | `projectcalico.org/v3` only | Discovered through the YAML editor and guarded by server-side dry-run, `resourceVersion` pinning, diff review, impact/risk summaries (risks require explicit acknowledgment) and exact confirmation. Deletes use a dry-run preview with removed manifest, impact and warnings before confirmation. |
+| `ipamblocks`, `blockaffinities` | `crd.projectcalico.org/v1` | none | Internal IPAM state, read-only; IPAM blocks feed pool utilization and exhaustion diagnostics. |
+| `caliconodestatuses` | `crd.projectcalico.org/v1` | none | Internal BGP/BIRD status, read-only; absent CRD or objects degrade gracefully. |
+
+No code path writes to `crd.projectcalico.org`. `projectcalico.org/v3` availability is probed before edits are enabled (200 available; 404, 403 or probe failure shows a notice and disables write actions), and errors from v3 operations distinguish missing API (404) from authorization failures (403).
+
+### Cilium capability matrix
+
+| Resource | Read path | Write path | Notes |
+| --- | --- | --- | --- |
+| `ciliumnodes`, `ciliumnetworkpolicies` | `cilium.io/v2` | none | Core detection and namespaced policy exploration. |
+| `ciliumclusterwidenetworkpolicies`, `ciliumendpoints`, `ciliumidentities`, `ciliumcidrgroups`, `ciliumloadbalancerippools`, `ciliumnodeconfigs` | `cilium.io/v2` | none | Optional; absent CRDs are skipped and refused/failed reads become access warnings. |
+| `ciliumpodippools`, `ciliuml2announcementpolicies` | `cilium.io/v2alpha1` | none | Optional unstable APIs; only read when served by the cluster. |
+| `configmaps` (`cilium-config` in `kube-system`) | `v1` | none | Parsed for display only; a refused read becomes an access warning. |
+
+In **Cilium → Policies**, select a row to inspect a namespaced or clusterwide policy. Search matches names, selectors and rule details. Clusterwide policies remain visible with a namespace selected. Kubernetes `NetworkPolicy` objects stay in **Network Policies**.
+
+The read-only explorer shows each `spec` or `specs` entry separately, including selectors, entities, CIDR exceptions, port ranges and their HTTP/DNS filters. An empty `endpointSelector` selects all endpoints in scope. By default, a nonempty allow or deny list triggers default-deny for that direction: `[{}]` contributes no peers, while `[]` and omitted lists have no effect. The panel shows `enableDefaultDeny` overrides. Matching denies take precedence, and L7 restrictions can still apply when default-deny is disabled. These are per-policy settings; the explorer does not simulate effective traffic. Tests cover rule parsing, filtering, refresh and headless detail navigation.
+
+## Configuration
+
+Create a `kmy-rune.toml` in the working directory, or pass `--config <path>`.
+
+Select the context name in the toolbar to switch clusters. The app reads
+`--kubeconfig`, `KUBECONFIG` (including platform-separated file lists), or
+`~/.kube/config`. The initial context comes from `[kubernetes].context` or
+the current context in that file. Switching never changes kubectl's context.
+Close open editors first. The app checks `/version` before switching; if
+that fails the current session stays active. A successful switch stops old
+watches and log streams and opens Overview with all namespaces selected.
+All keys can be overridden with `KMY_RUNE_` environment variables.
+
+```toml
+[kubernetes]
+default_namespace = "production"
+# Leave unset to use the kubeconfig's current context.
+# context = "my-context"
+request_timeout_secs = 30
+
+[ui]
+window_width = 1400
+window_height = 900
+theme = "dark"            # "dark" | "light" | "system"
+refresh_interval_secs = 30
+window_title = "My Kubernetes Manager"
+
+[metrics]
+enabled = true
+scrape_interval_secs = 15
+
+[alerting]
+enabled = false # Configure a real notification channel before enabling alerts.
+check_interval_secs = 60
+
+[[alerting.notifications]]
+name = "slack-ops"
+type = "slack"
+config = { webhook_url = "https://hooks.slack.com/services/..." }
+
+[[alerting.rules]]
+name = "pod-crashloop"
+resource_type = "Pod"
+condition = "CrashLoopBackOff"
+severity = "critical"
+channels = ["slack-ops"]
+```
+
+### Runtime UI state
+
+The theme and the namespace filter are written to a separate file, so the
+config above is never rewritten:
+
+| Platform | Path |
+| --- | --- |
+| Linux | `$XDG_CONFIG_HOME/kmy-rune/ui-state.toml` (or `~/.config/…`) |
+| macOS | `~/Library/Application Support/kmy-rune/ui-state.toml` |
+| Windows | `%APPDATA%\kmy-rune\ui-state.toml` |
