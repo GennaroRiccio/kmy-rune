@@ -6,4 +6,5 @@ AGENTS.md
 .keep-the-why
 .claude/
 content/
+/context/
 skills-locl.json
