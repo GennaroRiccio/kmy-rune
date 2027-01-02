@@ -40,6 +40,12 @@ pub struct CiliumNodeSummary {
     pub addresses: Vec<String>,
     pub pod_cidrs: Vec<String>,
     pub ipam_pools: usize,
+    /// IPv4 and IPv6 addresses reported as in use by the node IPAM status.
+    pub ipam_used: usize,
+    /// Pod CIDRs whose IPAM status is `depleted`.
+    pub depleted_pod_cidrs: Vec<String>,
+    /// Operator-reported IPAM error from `status.ipam.operator-status.error`.
+    pub operator_error: Option<String>,
     pub age_secs: i64,
 }
 
@@ -463,11 +469,40 @@ fn cilium_node_to_summary(object: DynamicObject) -> CiliumNodeSummary {
         .and_then(|ipam| ipam.get("pools"))
         .and_then(Value::as_object)
         .map_or(0, |pools| pools.len());
+    let status_ipam = object.data.get("status").and_then(|s| s.get("ipam"));
+    let ipam_used = status_ipam
+        .and_then(|ipam| ipam.get("used"))
+        .and_then(Value::as_object)
+        .map_or(0, |used| used.len())
+        + status_ipam
+            .and_then(|ipam| ipam.get("ipv6-used"))
+            .and_then(Value::as_object)
+            .map_or(0, |used| used.len());
+    let mut depleted_pod_cidrs: Vec<String> = status_ipam
+        .and_then(|ipam| ipam.get("pod-cidrs"))
+        .and_then(Value::as_object)
+        .map(|cidrs| {
+            cidrs
+                .iter()
+                .filter(|(_, status)| {
+                    status.get("status").and_then(Value::as_str) == Some("depleted")
+                })
+                .map(|(cidr, _)| cidr.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    depleted_pod_cidrs.sort();
+    let operator_error = status_ipam
+        .and_then(|ipam| ipam.get("operator-status"))
+        .and_then(|status| str_at(Some(status), "error"));
     CiliumNodeSummary {
         name: object.name_any(),
         addresses,
         pod_cidrs,
         ipam_pools,
+        ipam_used,
+        depleted_pod_cidrs,
+        operator_error,
         age_secs: super::age_secs(&object),
     }
 }
@@ -1061,6 +1096,20 @@ mod tests {
                         "podCIDRs": ["10.244.0.0/24"],
                         "pools": { "default": {} }
                     }
+                },
+                "status": {
+                    "ipam": {
+                        "used": {
+                            "10.244.0.2": { "owner": "web-1" },
+                            "10.244.0.3": { "owner": "web-2" }
+                        },
+                        "ipv6-used": { "fd00::1": { "owner": "web-1" } },
+                        "pod-cidrs": {
+                            "10.244.0.0/24": { "status": "in-use" },
+                            "10.245.0.0/24": { "status": "depleted" }
+                        },
+                        "operator-status": { "error": "no more CIDRs" }
+                    }
                 }
             }),
         ));
@@ -1071,6 +1120,9 @@ mod tests {
         );
         assert_eq!(node.pod_cidrs, vec!["10.244.0.0/24"]);
         assert_eq!(node.ipam_pools, 1);
+        assert_eq!(node.ipam_used, 3);
+        assert_eq!(node.depleted_pod_cidrs, vec!["10.245.0.0/24"]);
+        assert_eq!(node.operator_error.as_deref(), Some("no more CIDRs"));
 
         let endpoint = cilium_endpoint_to_summary(dynamic(
             Some("prod"),

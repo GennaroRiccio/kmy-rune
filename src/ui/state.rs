@@ -74,6 +74,32 @@ pub struct CalicoDiagnostic {
     pub message: String,
 }
 
+/// Severity of a Cilium diagnostic derived from the current snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CiliumDiagnosticSeverity {
+    Critical,
+    Warning,
+    Info,
+}
+
+impl CiliumDiagnosticSeverity {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Critical => "critical",
+            Self::Warning => "warning",
+            Self::Info => "info",
+        }
+    }
+}
+
+/// One actionable or informational Cilium finding shown in the diagnostics panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CiliumDiagnostic {
+    pub severity: CiliumDiagnosticSeverity,
+    pub category: &'static str,
+    pub message: String,
+}
+
 /// Lines kept per log buffer; old lines drop so a noisy pod cannot grow memory forever.
 const LOG_LINE_LIMIT: usize = 5_000;
 
@@ -2181,15 +2207,49 @@ impl AppState {
         })
     }
 
-    /// Cilium system pods (agent, operator, envoyd, relay) from the watched pod list.
+    /// Cilium system pods (agent, operator, envoy, relay, UI) from the watched pod list.
     pub fn cilium_component_pods(&self) -> impl Iterator<Item = &PodSummary> {
         self.pods.iter().filter(|pod| {
             pod.namespace == "cilium-system"
                 || pod.name.starts_with("cilium-")
+                || pod.name.starts_with("hubble-")
                 || matches!(
                     pod.labels.get("k8s-app").map(String::as_str),
-                    Some("cilium" | "cilium-operator" | "cilium-envoy" | "hubble-relay")
+                    Some(
+                        "cilium"
+                            | "cilium-operator"
+                            | "cilium-envoy"
+                            | "hubble-relay"
+                            | "hubble-ui"
+                    )
                 )
+        })
+    }
+
+    /// Optional Hubble Relay pods in the current pod snapshot.
+    pub fn cilium_hubble_relay_pods(&self) -> impl Iterator<Item = &PodSummary> {
+        self.pods.iter().filter(|pod| {
+            pod.name.starts_with("hubble-relay")
+                || pod
+                    .labels
+                    .get("k8s-app")
+                    .is_some_and(|v| v == "hubble-relay")
+                || pod
+                    .labels
+                    .get("app.kubernetes.io/name")
+                    .is_some_and(|v| v == "hubble-relay")
+        })
+    }
+
+    /// Optional Hubble UI pods in the current pod snapshot.
+    pub fn cilium_hubble_ui_pods(&self) -> impl Iterator<Item = &PodSummary> {
+        self.pods.iter().filter(|pod| {
+            pod.name.starts_with("hubble-ui")
+                || pod.labels.get("k8s-app").is_some_and(|v| v == "hubble-ui")
+                || pod
+                    .labels
+                    .get("app.kubernetes.io/name")
+                    .is_some_and(|v| v == "hubble-ui")
         })
     }
 
@@ -2749,6 +2809,363 @@ impl AppState {
             CalicoDiagnosticSeverity::Critical => 0,
             CalicoDiagnosticSeverity::Warning => 1,
             CalicoDiagnosticSeverity::Info => 2,
+        });
+        diagnostics
+    }
+
+    /// Kubernetes events relevant to Cilium or Hubble components and resources.
+    pub fn cilium_events(&self) -> impl Iterator<Item = &EventSummary> {
+        self.events.iter().filter(|event| {
+            event.namespace == "cilium-system"
+                || ["cilium", "hubble"].iter().any(|needle| {
+                    event.object.to_lowercase().contains(needle)
+                        || event.source.to_lowercase().contains(needle)
+                        || event.name.to_lowercase().contains(needle)
+                })
+        })
+    }
+
+    /// Diagnostics derived from the Cilium snapshot, component pods and events.
+    pub fn cilium_diagnostics(&self) -> Vec<CiliumDiagnostic> {
+        let Some(snapshot) = &self.cilium else {
+            return Vec::new();
+        };
+        let mut diagnostics = Vec::new();
+        let mut push =
+            |severity: CiliumDiagnosticSeverity, category: &'static str, message: String| {
+                diagnostics.push(CiliumDiagnostic {
+                    severity,
+                    category,
+                    message,
+                });
+            };
+
+        for warning in &snapshot.access_warnings {
+            push(CiliumDiagnosticSeverity::Warning, "Access", warning.clone());
+        }
+
+        // Configuration anomalies and optional Hubble state.
+        if let Some(config) = &snapshot.config {
+            if let Some(mode) = config
+                .cni_chaining_mode
+                .as_deref()
+                .filter(|mode| !mode.is_empty() && !matches!(*mode, "none" | "disabled" | "false"))
+            {
+                push(
+                    CiliumDiagnosticSeverity::Info,
+                    "Config",
+                    format!(
+                        "Cilium is running in CNI chaining mode {mode}; some features depend on the chained CNI."
+                    ),
+                );
+            }
+            if config
+                .ipam
+                .as_deref()
+                .is_none_or(|ipam| ipam.trim().is_empty())
+            {
+                push(
+                    CiliumDiagnosticSeverity::Warning,
+                    "Config",
+                    "Cilium IPAM mode is not configured in cilium-config.".into(),
+                );
+            }
+            if let Some(value) = config
+                .kube_proxy_replacement
+                .as_deref()
+                .filter(|value| !value.is_empty())
+            {
+                let normalized = value.to_ascii_lowercase();
+                if !matches!(
+                    normalized.as_str(),
+                    "true" | "false" | "disabled" | "strict" | "probe" | "partial" | "auto"
+                ) {
+                    push(
+                        CiliumDiagnosticSeverity::Warning,
+                        "Config",
+                        format!(
+                            "Unrecognized kube-proxy-replacement value '{value}' in cilium-config."
+                        ),
+                    );
+                } else if !matches!(normalized.as_str(), "false" | "disabled")
+                    && self
+                        .pods
+                        .iter()
+                        .any(|pod| pod.name.starts_with("kube-proxy"))
+                {
+                    push(
+                        CiliumDiagnosticSeverity::Warning,
+                        "Config",
+                        format!(
+                            "kube-proxy replacement is '{value}' while kube-proxy pods are present in the current snapshot."
+                        ),
+                    );
+                }
+            }
+            let hubble_enabled = config.hubble_enabled.as_deref().is_some_and(|value| {
+                matches!(value.to_ascii_lowercase().as_str(), "true" | "1" | "yes")
+            });
+            if hubble_enabled && self.cilium_hubble_relay_pods().next().is_none() {
+                push(
+                    CiliumDiagnosticSeverity::Info,
+                    "Config",
+                    "Hubble is enabled but no Hubble Relay pod is present in the current pod snapshot.".into(),
+                );
+            }
+        }
+
+        // Component pod health, readiness, restarts and container states.
+        for pod in self.cilium_component_pods() {
+            let unhealthy = !matches!(
+                pod.status,
+                PodPhase::Running | PodPhase::Completed | PodPhase::Succeeded
+            );
+            if unhealthy {
+                let severity = match pod.status {
+                    PodPhase::CrashLoopBackOff
+                    | PodPhase::ImagePullBackOff
+                    | PodPhase::Failed
+                    | PodPhase::Error => CiliumDiagnosticSeverity::Critical,
+                    _ => CiliumDiagnosticSeverity::Warning,
+                };
+                push(
+                    severity,
+                    "Pod",
+                    format!(
+                        "Pod {}/{} is {} (ready {})",
+                        pod.namespace, pod.name, pod.status, pod.ready
+                    ),
+                );
+            } else if let Some((ready, total)) = pod.ready.split_once('/')
+                && let (Ok(ready), Ok(total)) =
+                    (ready.trim().parse::<u32>(), total.trim().parse::<u32>())
+                && total > 0
+                && ready < total
+            {
+                push(
+                    CiliumDiagnosticSeverity::Warning,
+                    "Pod",
+                    format!(
+                        "Pod {}/{} is only {}/{} ready",
+                        pod.namespace, pod.name, ready, total
+                    ),
+                );
+            }
+            if pod.restarts > 0 {
+                push(
+                    CiliumDiagnosticSeverity::Warning,
+                    "Pod",
+                    format!(
+                        "Pod {}/{} has {} restart(s)",
+                        pod.namespace, pod.name, pod.restarts
+                    ),
+                );
+            }
+            for container in pod.containers.iter().chain(pod.init_containers.iter()) {
+                match &container.state {
+                    ContainerState::Waiting { reason } => {
+                        let reason = reason.as_deref().unwrap_or("Waiting");
+                        let severity = if matches!(
+                            reason,
+                            "CrashLoopBackOff"
+                                | "ImagePullBackOff"
+                                | "ErrImagePull"
+                                | "CreateContainerConfigError"
+                        ) {
+                            CiliumDiagnosticSeverity::Critical
+                        } else {
+                            CiliumDiagnosticSeverity::Warning
+                        };
+                        push(
+                            severity,
+                            "Pod",
+                            format!(
+                                "Container {}/{}/{} is waiting: {reason}",
+                                pod.namespace, pod.name, container.name
+                            ),
+                        );
+                    }
+                    ContainerState::Terminated {
+                        exit_code, reason, ..
+                    } if *exit_code != 0 => {
+                        let reason = reason
+                            .as_deref()
+                            .map(|reason| format!(" ({reason})"))
+                            .unwrap_or_default();
+                        push(
+                            CiliumDiagnosticSeverity::Critical,
+                            "Pod",
+                            format!(
+                                "Container {}/{}/{} terminated with exit code {exit_code}{reason}",
+                                pod.namespace, pod.name, container.name
+                            ),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Endpoint state and identity completeness.
+        for endpoint in &snapshot.endpoints {
+            let label = format!("{}/{}", endpoint.namespace, endpoint.name);
+            match endpoint.state.as_deref() {
+                Some(state) if state.eq_ignore_ascii_case("ready") => {}
+                Some(state) => push(
+                    CiliumDiagnosticSeverity::Warning,
+                    "Endpoint",
+                    format!("CiliumEndpoint {label} is {state}"),
+                ),
+                None => push(
+                    CiliumDiagnosticSeverity::Warning,
+                    "Endpoint",
+                    format!("CiliumEndpoint {label} has no reported state"),
+                ),
+            }
+            if endpoint.identity_id.is_none() {
+                push(
+                    CiliumDiagnosticSeverity::Warning,
+                    "Endpoint",
+                    format!("CiliumEndpoint {label} has no Cilium identity"),
+                );
+            } else if endpoint.identity_labels == 0 {
+                push(
+                    CiliumDiagnosticSeverity::Warning,
+                    "Endpoint",
+                    format!("CiliumEndpoint {label} identity has no labels"),
+                );
+            }
+        }
+
+        // Node IPAM status reported by cilium-operator.
+        for node in &snapshot.nodes {
+            if let Some(error) = &node.operator_error {
+                push(
+                    CiliumDiagnosticSeverity::Critical,
+                    "IPAM",
+                    format!(
+                        "CiliumNode {} reports an IPAM operator error: {error}",
+                        node.name
+                    ),
+                );
+            }
+            if !node.depleted_pod_cidrs.is_empty() {
+                push(
+                    CiliumDiagnosticSeverity::Warning,
+                    "IPAM",
+                    format!(
+                        "CiliumNode {} has {} depleted pod CIDR(s): {}",
+                        node.name,
+                        node.depleted_pod_cidrs.len(),
+                        node.depleted_pod_cidrs.join(", ")
+                    ),
+                );
+            }
+            if node.pod_cidrs.is_empty() && node.ipam_pools == 0 {
+                push(
+                    CiliumDiagnosticSeverity::Warning,
+                    "IPAM",
+                    format!("CiliumNode {} has no pod CIDRs or IPAM pools.", node.name),
+                );
+            }
+        }
+
+        // Pool and CIDR group completeness.
+        for group in &snapshot.cidr_groups {
+            if group.cidrs.is_empty() {
+                push(
+                    CiliumDiagnosticSeverity::Warning,
+                    "CIDR",
+                    format!("CiliumCIDRGroup {} has no externalCIDRs.", group.name),
+                );
+            }
+        }
+        for pool in &snapshot.lb_ip_pools {
+            if pool.cidrs.is_empty() {
+                push(
+                    CiliumDiagnosticSeverity::Warning,
+                    "IPAM",
+                    format!("Load balancer IP pool {} defines no CIDRs.", pool.name),
+                );
+            }
+            if pool.detail.as_deref() == Some("disabled") {
+                push(
+                    CiliumDiagnosticSeverity::Warning,
+                    "IPAM",
+                    format!("Load balancer IP pool {} is disabled.", pool.name),
+                );
+            }
+        }
+        for pool in &snapshot.pod_ip_pools {
+            if pool.cidrs.is_empty() {
+                push(
+                    CiliumDiagnosticSeverity::Warning,
+                    "IPAM",
+                    format!("Pod IP pool {} defines no CIDRs.", pool.name),
+                );
+            }
+        }
+
+        // Runtime policy shapes that broaden or disable enforcement.
+        for policy in &snapshot.policies {
+            let id = policy.id();
+            for (index, spec) in policy.specs.iter().enumerate() {
+                let suffix = if policy.specs.len() > 1 {
+                    format!(" spec {}", index + 1)
+                } else {
+                    String::new()
+                };
+                if spec.endpoint_selector.as_deref() == Some("{} (all endpoints)")
+                    && spec.node_selector.is_none()
+                {
+                    push(
+                        CiliumDiagnosticSeverity::Warning,
+                        "Policy",
+                        format!(
+                            "Policy {id}{suffix} has an empty endpointSelector and selects every endpoint in scope."
+                        ),
+                    );
+                }
+                let mut disabled = Vec::new();
+                if spec.ingress.enable_default_deny == Some(false) {
+                    disabled.push("ingress");
+                }
+                if spec.egress.enable_default_deny == Some(false) {
+                    disabled.push("egress");
+                }
+                if !disabled.is_empty() {
+                    push(
+                        CiliumDiagnosticSeverity::Warning,
+                        "Policy",
+                        format!(
+                            "Policy {id}{suffix} explicitly disables default-deny for {}.",
+                            disabled.join(" and ")
+                        ),
+                    );
+                }
+            }
+        }
+
+        // Recent Cilium warning events.
+        for event in self
+            .cilium_events()
+            .filter(|event| event.event_type == EventType::Warning)
+            .take(5)
+        {
+            push(
+                CiliumDiagnosticSeverity::Warning,
+                "Event",
+                format!(
+                    "Cilium warning event {} on {}: {}",
+                    event.reason, event.object, event.message
+                ),
+            );
+        }
+
+        diagnostics.sort_by_key(|diagnostic| match diagnostic.severity {
+            CiliumDiagnosticSeverity::Critical => 0,
+            CiliumDiagnosticSeverity::Warning => 1,
+            CiliumDiagnosticSeverity::Info => 2,
         });
         diagnostics
     }
@@ -6137,6 +6554,9 @@ mod tests {
                 ],
                 pod_cidrs: vec!["10.245.0.0/24".into()],
                 ipam_pools: 0,
+                ipam_used: 1,
+                depleted_pod_cidrs: Vec::new(),
+                operator_error: None,
                 age_secs: 120,
             }],
             endpoints: vec![crate::kube_client::cilium::CiliumEndpointSummary {
@@ -6789,5 +7209,255 @@ mod tests {
                 if namespace.is_empty() && name == "partners"
         ));
         assert!(rt.state.delete_preview.is_none());
+    }
+
+    #[test]
+    fn cilium_diagnostics_flag_pod_endpoint_ipam_config_and_events() {
+        let mut state = test_state();
+        let mut snapshot = cilium_snapshot();
+        snapshot.config.as_mut().unwrap().kube_proxy_replacement = Some("strict".into());
+        snapshot.nodes[0].operator_error = Some("no CIDRs".into());
+        snapshot.nodes[0].depleted_pod_cidrs = vec!["10.245.1.0/24".into()];
+        snapshot.endpoints[0].state = Some("not-ready".into());
+        snapshot.endpoints[0].identity_id = None;
+        snapshot.endpoints[0].identity_labels = 0;
+        snapshot.policies[0].specs[0].endpoint_selector = Some("{} (all endpoints)".into());
+        snapshot.policies[0].specs[0].egress.enable_default_deny = Some(false);
+        snapshot.cidr_groups[0].cidrs.clear();
+        snapshot.lb_ip_pools[0].detail = Some("disabled".into());
+        state.apply(Update::Cilium(Some(snapshot)));
+
+        let mut bad_pod = pod("cilium-nwflm", "kube-system");
+        bad_pod.status = PodPhase::CrashLoopBackOff;
+        bad_pod.ready = "0/2".into();
+        bad_pod.restarts = 4;
+        bad_pod.containers = vec![ContainerSummary {
+            name: "cilium-agent".into(),
+            image: "quay.io/cilium/cilium:v1.20".into(),
+            ready: false,
+            restarts: 4,
+            state: ContainerState::Waiting {
+                reason: Some("CrashLoopBackOff".into()),
+            },
+            cpu_request: None,
+            memory_request: None,
+            cpu_limit: None,
+            memory_limit: None,
+        }];
+        state.pods = vec![
+            bad_pod,
+            pod("kube-proxy-abc", "kube-system"),
+            pod("web-0", "prod"),
+        ];
+        state.events = vec![
+            EventSummary {
+                name: "ev-cilium".into(),
+                namespace: "kube-system".into(),
+                event_type: EventType::Warning,
+                reason: "BackOff".into(),
+                object: "Pod/cilium-nwflm".into(),
+                object_uid: None,
+                message: "Back-off restarting failed container".into(),
+                source: "kubelet".into(),
+                count: 3,
+                age_secs: 5,
+            },
+            EventSummary {
+                name: "ev-other".into(),
+                namespace: "kube-system".into(),
+                event_type: EventType::Warning,
+                reason: "Unhealthy".into(),
+                object: "Pod/coredns".into(),
+                object_uid: None,
+                message: "Readiness probe failed".into(),
+                source: "kubelet".into(),
+                count: 1,
+                age_secs: 10,
+            },
+            EventSummary {
+                name: "ev-prod".into(),
+                namespace: "prod".into(),
+                event_type: EventType::Normal,
+                reason: "Scheduled".into(),
+                object: "Pod/web-0".into(),
+                object_uid: None,
+                message: "Assigned".into(),
+                source: "scheduler".into(),
+                count: 1,
+                age_secs: 15,
+            },
+        ];
+        assert_eq!(state.cilium_events().count(), 1);
+        let diagnostics = state.cilium_diagnostics();
+        let messages: Vec<&str> = diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect();
+        for expected in [
+            "Pod kube-system/cilium-nwflm is CrashLoopBackOff (ready 0/2)",
+            "Pod kube-system/cilium-nwflm has 4 restart(s)",
+            "Container kube-system/cilium-nwflm/cilium-agent is waiting: CrashLoopBackOff",
+            "CiliumEndpoint kube-system/coredns-abc is not-ready",
+            "CiliumEndpoint kube-system/coredns-abc has no Cilium identity",
+            "CiliumNode kind-control-plane reports an IPAM operator error: no CIDRs",
+            "CiliumNode kind-control-plane has 1 depleted pod CIDR(s): 10.245.1.0/24",
+            "kube-proxy replacement is 'strict' while kube-proxy pods are present in the current snapshot.",
+            "Hubble is enabled but no Hubble Relay pod is present in the current pod snapshot.",
+            "Policy CiliumNetworkPolicy-prod/allow-dns has an empty endpointSelector and selects every endpoint in scope.",
+            "Policy CiliumNetworkPolicy-prod/allow-dns explicitly disables default-deny for egress.",
+            "CiliumCIDRGroup partners has no externalCIDRs.",
+            "Load balancer IP pool lb-pool is disabled.",
+            "Cilium warning event BackOff on Pod/cilium-nwflm: Back-off restarting failed container",
+        ] {
+            assert!(
+                messages.contains(&expected),
+                "missing {expected:?} in {messages:?}"
+            );
+        }
+        assert!(
+            !messages
+                .iter()
+                .any(|message| message.contains("Readiness probe failed"))
+        );
+        let find = |needle: &str| {
+            diagnostics
+                .iter()
+                .find(|diagnostic| diagnostic.message.contains(needle))
+                .unwrap()
+        };
+        assert_eq!(
+            find("is CrashLoopBackOff").severity,
+            CiliumDiagnosticSeverity::Critical
+        );
+        assert_eq!(
+            find("IPAM operator error").severity,
+            CiliumDiagnosticSeverity::Critical
+        );
+        assert_eq!(
+            find("is not-ready").severity,
+            CiliumDiagnosticSeverity::Warning
+        );
+        assert_eq!(find("kube-proxy replacement").category, "Config");
+        assert_eq!(find("warning event").category, "Event");
+        assert!(
+            diagnostics
+                .iter()
+                .all(|diagnostic| diagnostic.category != "Bogus")
+        );
+        // Findings are sorted critical-first.
+        assert_eq!(
+            diagnostics.first().unwrap().severity,
+            CiliumDiagnosticSeverity::Critical
+        );
+    }
+
+    #[test]
+    fn cilium_view_shows_diagnostics_hubble_and_events() {
+        let mut state = test_state();
+        let mut snapshot = cilium_snapshot();
+        snapshot.nodes[0].operator_error = Some("pool exhausted".into());
+        state.apply(Update::Cilium(Some(snapshot)));
+        let mut bad_pod = pod("cilium-nwflm", "kube-system");
+        bad_pod.status = PodPhase::CrashLoopBackOff;
+        bad_pod.ready = "0/2".into();
+        bad_pod.restarts = 2;
+        state.pods = vec![
+            bad_pod,
+            pod("hubble-relay-0", "kube-system"),
+            pod("hubble-ui-0", "kube-system"),
+        ];
+        state.events = vec![EventSummary {
+            name: "ev-cilium".into(),
+            namespace: "kube-system".into(),
+            event_type: EventType::Warning,
+            reason: "BackOff".into(),
+            object: "Pod/cilium-nwflm".into(),
+            object_uid: None,
+            message: "Back-off restarting failed container".into(),
+            source: "kubelet".into(),
+            count: 3,
+            age_secs: 5,
+        }];
+        state.active_tab = NavTab::Cilium;
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::ui::views::root_view,
+            (1500.0, 3600.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.3);
+        let texts: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter_map(|element| element.text)
+            .collect();
+        for expected in [
+            "Diagnostics",
+            "CiliumNode kind-control-plane reports an IPAM operator error: pool exhausted",
+            "Pod kube-system/cilium-nwflm is CrashLoopBackOff (ready 0/2)",
+            "Hubble (optional)",
+            "Cilium events",
+            "Back-off restarting failed container",
+        ] {
+            assert!(
+                texts.iter().any(|text| text.contains(expected)),
+                "missing {expected:?} in {texts:?}"
+            );
+        }
+        for key in [
+            "cilium-diagnostics",
+            "cilium-diagnostic-0",
+            "cilium-hubble",
+            "cilium-hubble-relay-kube-system/hubble-relay-0",
+            "cilium-hubble-ui-kube-system/hubble-ui-0",
+            "cilium-event-kube-system/ev-cilium",
+        ] {
+            assert!(rt.find(key).is_some(), "missing key {key}");
+        }
+    }
+
+    #[test]
+    fn cilium_view_shows_empty_diagnostics_and_events() {
+        let mut state = test_state();
+        let mut snapshot = cilium_snapshot();
+        snapshot.config = None;
+        snapshot.nodes.clear();
+        snapshot.endpoints.clear();
+        snapshot.policies.clear();
+        snapshot.cidr_groups.clear();
+        snapshot.pod_ip_pools.clear();
+        snapshot.lb_ip_pools.clear();
+        snapshot.l2_announcement_policies.clear();
+        snapshot.access_warnings.clear();
+        state.apply(Update::Cilium(Some(snapshot)));
+        state.active_tab = NavTab::Cilium;
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::ui::views::root_view,
+            (1400.0, 1800.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.3);
+        let texts: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter_map(|element| element.text)
+            .collect();
+        for expected in [
+            "No Cilium diagnostics detected.",
+            "No recent Cilium events.",
+            "Hubble Relay: No Hubble Relay pod in the current pod snapshot.",
+            "Hubble UI: No Hubble UI pod in the current pod snapshot.",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing {expected:?} in {texts:?}"
+            );
+        }
+        for key in ["cilium-diagnostics", "cilium-hubble"] {
+            assert!(rt.find(key).is_some(), "missing key {key}");
+        }
     }
 }
