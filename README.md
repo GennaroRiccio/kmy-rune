@@ -50,7 +50,7 @@ definitions (CRDs) are detected. If access is partial, the app lists the resourc
 it couldn't read.
 
 - **[Calico](docs/guide.md#calico-capability-and-security-matrix)** — Inspect policies, IP pools, IPAM utilization, BGP peers and operator health. Editing supported resources requires the `projectcalico.org/v3` API. Internal Calico resources remain read-only.
-- **[Cilium](docs/guide.md#cilium-capability-matrix)** — Inspect nodes, endpoints, identities, IP pools and agent configuration. Search namespaced and clusterwide policies and review L3/L4/L7 rules, deny precedence and directional default-deny settings. Edit supported Cilium CRDs through the shared manifest editor with server-side dry-run, `resourceVersion` pinning, diff and risk review; internal Cilium resources remain read-only.
+- **[Cilium](docs/guide.md#cilium-capability-matrix)** — Inspect nodes, endpoints, identities, IP pools and agent configuration. Search namespaced and clusterwide policies and review L3/L4/L7 rules, deny precedence and directional default-deny settings. Edit supported Cilium CRDs through the shared manifest editor with server-side dry-run, `resourceVersion` pinning, diff/risk review, pool-overlap and CIDR-reference guardrails, and delete dry-run previews; internal Cilium resources remain read-only.
 
 ## Configuration
 

@@ -539,7 +539,7 @@ pub struct ManifestEditorState {
     pub error: Option<String>,
 }
 
-/// State for the Calico delete dry-run review overlay.
+/// State for the provider delete dry-run review overlay (Calico and Cilium).
 #[derive(Debug, Clone)]
 pub struct DeletePreviewState {
     pub kind: EditableKind,
@@ -1131,6 +1131,10 @@ impl AppState {
                 }
             }
             Update::ManifestEditResult { request, result } => {
+                let result = result.map(|mut preview| {
+                    self.enrich_cilium_edit_preview(&mut preview);
+                    preview
+                });
                 if let Some(editor) = &mut self.manifest_editor
                     && editor.request == request
                 {
@@ -1184,6 +1188,11 @@ impl AppState {
                                         ));
                                     }
                                 }
+                            }
+                            if preview.kind.is_cilium()
+                                && let Some(snapshot) = &self.cilium
+                            {
+                                enrich_cilium_delete_preview(&mut preview, snapshot);
                             }
                             dialog.preview = Some(preview);
                             dialog.error = None;
@@ -1341,8 +1350,10 @@ impl AppState {
             }
             return false;
         }
+        let Ok(object) = serde_yaml::from_str::<serde_json::Value>(&yaml) else {
+            return true;
+        };
         if kind == EditableKind::IpPool
-            && let Ok(object) = serde_yaml::from_str::<serde_json::Value>(&yaml)
             && let Some(cidr) = object.pointer("/spec/cidr").and_then(|v| v.as_str())
             && let Some(snapshot) = &self.calico
             && let Some(conflict) = snapshot.pools.iter().find(|pool| {
@@ -1357,7 +1368,99 @@ impl AppState {
             }
             return false;
         }
+        if kind.is_cilium()
+            && let Some(error) = self.cilium_manifest_overlap_error(kind, &name, &object)
+        {
+            if let Some(editor) = &mut self.manifest_editor {
+                editor.error = Some(error);
+            }
+            return false;
+        }
         true
+    }
+
+    fn enrich_cilium_edit_preview(&self, preview: &mut ManifestEditPreview) {
+        if preview.kind != EditableKind::CiliumCIDRGroup || preview.creating {
+            return;
+        }
+        let Some(snapshot) = &self.cilium else {
+            return;
+        };
+        let refs = cilium_cidr_group_references(snapshot, &preview.name);
+        if !refs.is_empty() {
+            preview.warnings.push(format!(
+                "CIDR group is referenced by {} Cilium policy/policies: {}. Changes can affect their rules.",
+                refs.len(),
+                refs.join(", ")
+            ));
+        }
+    }
+
+    fn cilium_manifest_overlap_error(
+        &self,
+        kind: EditableKind,
+        editor_name: &str,
+        object: &serde_json::Value,
+    ) -> Option<String> {
+        let Some(snapshot) = &self.cilium else {
+            return None;
+        };
+        let name = object
+            .pointer("/metadata/name")
+            .and_then(|value| value.as_str())
+            .unwrap_or(editor_name);
+        let (cidrs, existing): (Vec<&str>, &[crate::kube_client::cilium::CiliumPoolSummary]) =
+            match kind {
+                EditableKind::CiliumLoadBalancerIPPool => {
+                    let cidrs = object
+                        .pointer("/spec/blocks")
+                        .and_then(|value| value.as_array())
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|block| block.get("cidr").and_then(|value| value.as_str()))
+                        .collect();
+                    (cidrs, &snapshot.lb_ip_pools)
+                }
+                EditableKind::CiliumPodIPPool => {
+                    let mut cidrs = Vec::new();
+                    for family in ["ipv4", "ipv6"] {
+                        if let Some(list) = object
+                            .pointer(&format!("/spec/{family}/cidrs"))
+                            .and_then(|value| value.as_array())
+                        {
+                            cidrs.extend(list.iter().filter_map(|cidr| cidr.as_str()));
+                        }
+                    }
+                    (cidrs, &snapshot.pod_ip_pools)
+                }
+                _ => return None,
+            };
+        for (index, cidr) in cidrs.iter().enumerate() {
+            if let Some((pool, conflict)) = existing.iter().find_map(|pool| {
+                if pool.name == name {
+                    return None;
+                }
+                pool.cidrs
+                    .iter()
+                    .find(|existing| crate::kube_client::manifest::cidr_overlaps(cidr, existing))
+                    .map(|existing| (pool, existing))
+            }) {
+                return Some(format!(
+                    "{} CIDR {cidr} overlaps existing pool {} ({conflict})",
+                    kind.label(),
+                    pool.name
+                ));
+            }
+            if cidrs.iter().enumerate().any(|(other_index, other)| {
+                other_index != index && crate::kube_client::manifest::cidr_overlaps(cidr, other)
+            }) {
+                return Some(format!(
+                    "{} CIDR {cidr} overlaps against another CIDR in this manifest",
+                    kind.label()
+                ));
+            }
+        }
+        None
     }
 
     pub(crate) fn edit_manifest(&mut self, kind: EditableKind, namespace: &str, name: &str) {
@@ -1403,7 +1506,7 @@ impl AppState {
             self.push_toast(false, format!("Deleting {} is not supported", kind.label()));
             return;
         }
-        if kind.is_calico() {
+        if kind.is_calico() || kind.is_cilium() {
             self.delete_preview_request += 1;
             let request = self.delete_preview_request;
             self.delete_preview = Some(DeletePreviewState {
@@ -2934,6 +3037,81 @@ pub(crate) fn global_key(st: &mut AppState, ev: &rune::KeyEvent, _tx: &mut rune:
         return true;
     }
     false
+}
+
+fn policy_references_cidr_group(
+    specs: &[crate::kube_client::cilium::CiliumPolicySpec],
+    group: &str,
+) -> bool {
+    let mut found = false;
+    let mut check = |text: &str| {
+        if found {
+            return;
+        }
+        let mut rest = text;
+        while let Some(index) = rest.find("cidrGroupRef=") {
+            rest = &rest[index + "cidrGroupRef=".len()..];
+            let end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
+                .unwrap_or(rest.len());
+            if &rest[..end] == group {
+                found = true;
+                return;
+            }
+            rest = &rest[end..];
+        }
+    };
+    for spec in specs {
+        for direction in [&spec.ingress, &spec.egress] {
+            for text in direction.allow.iter().chain(direction.deny.iter()) {
+                check(text);
+            }
+        }
+    }
+    found
+}
+
+fn cilium_cidr_group_references(snapshot: &CiliumSnapshot, group: &str) -> Vec<String> {
+    let mut ids: Vec<String> = snapshot
+        .policies
+        .iter()
+        .filter(|policy| policy_references_cidr_group(&policy.specs, group))
+        .map(CiliumPolicySummary::id)
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+fn enrich_cilium_delete_preview(
+    preview: &mut crate::kube_client::manifest::ManifestDeletePreview,
+    snapshot: &CiliumSnapshot,
+) {
+    match preview.kind {
+        EditableKind::CiliumCIDRGroup => {
+            let refs = cilium_cidr_group_references(snapshot, &preview.name);
+            if !refs.is_empty() {
+                preview.warnings.push(format!(
+                    "CIDR group is referenced by {} Cilium policy/policies: {}. Deleting it can leave those policies without their intended CIDRs.",
+                    refs.len(),
+                    refs.join(", ")
+                ));
+            }
+        }
+        EditableKind::CiliumPodIPPool if snapshot.pod_ip_pools.len() <= 1 => {
+            preview.warnings.push(
+                "This is the only Cilium pod IP pool in the snapshot; deleting it can stop new pod IP allocation."
+                    .into(),
+            );
+        }
+        EditableKind::CiliumLoadBalancerIPPool if snapshot.lb_ip_pools.len() <= 1 => {
+            preview.warnings.push(
+                "This is the only Cilium load balancer IP pool in the snapshot; deleting it can stop new Service IP allocation."
+                    .into(),
+            );
+        }
+        _ => {}
+    }
 }
 
 #[cfg(test)]
@@ -6350,22 +6528,266 @@ mod tests {
         state.manifest_editor = None;
 
         state.confirm_delete_resource(EditableKind::CiliumNetworkPolicy, "prod", "allow-dns");
-        assert!(state.delete_preview.is_none());
+        assert!(state.confirm_dialog.is_none());
         let dialog = state
-            .confirm_dialog
+            .delete_preview
             .as_ref()
-            .expect("Cilium confirm dialog");
-        assert_eq!(dialog.title, "Delete CiliumNetworkPolicy");
+            .expect("Cilium delete preview");
+        assert!(dialog.loading);
+        let delete_request = dialog.request;
         assert!(matches!(
-            &dialog.action,
-            ConfirmAction::DeleteResource { kind: EditableKind::CiliumNetworkPolicy, namespace, name }
-                if namespace == "prod" && name == "allow-dns"
+            commands.try_recv().unwrap(),
+            UiEvent::PreviewDeleteResource { request, kind: EditableKind::CiliumNetworkPolicy, namespace, name }
+                if request == delete_request && namespace == "prod" && name == "allow-dns"
         ));
+        state.apply(Update::DeletePreviewResult {
+            request: delete_request,
+            result: Ok(ManifestDeletePreview {
+                kind: EditableKind::CiliumNetworkPolicy,
+                namespace: "prod".into(),
+                name: "allow-dns".into(),
+                yaml: "apiVersion: cilium.io/v2\nkind: CiliumNetworkPolicy\n".into(),
+                warnings: vec!["Deleting a Cilium network policy removes enforcement.".into()],
+                impact: vec!["Deletes CiliumNetworkPolicy prod/allow-dns".into()],
+            }),
+        });
+        let preview = state
+            .delete_preview
+            .as_ref()
+            .and_then(|dialog| dialog.preview.as_ref())
+            .expect("Cilium delete preview loaded");
+        assert!(!preview.warnings.is_empty());
+        state.delete_preview = None;
         assert!(state.cilium_editing_available());
         assert!(state.cilium_kind_editable(EditableKind::CiliumNetworkPolicy));
         assert!(!state.cilium_kind_editable(EditableKind::CiliumCIDRGroup));
         state.apply(Update::Cilium(Some(cilium_snapshot())));
         assert!(state.cilium_editing_available());
         assert!(state.cilium_kind_editable(EditableKind::CiliumCIDRGroup));
+    }
+
+    #[test]
+    fn cilium_phase4_delete_preview_warns_for_cidr_refs_and_only_pool() {
+        let mut state = test_state();
+        let mut snapshot = cilium_snapshot();
+        snapshot.policies[0].specs[0]
+            .egress
+            .deny
+            .push("L3 toCIDRSet: cidrGroupRef=partners".into());
+        state.apply(Update::Cilium(Some(snapshot)));
+        state.confirm_delete_resource(EditableKind::CiliumCIDRGroup, "", "partners");
+        let request = state.delete_preview.as_ref().unwrap().request;
+        state.apply(Update::DeletePreviewResult {
+            request,
+            result: Ok(ManifestDeletePreview {
+                kind: EditableKind::CiliumCIDRGroup,
+                namespace: String::new(),
+                name: "partners".into(),
+                yaml: "apiVersion: cilium.io/v2\nkind: CiliumCIDRGroup\n".into(),
+                warnings: vec!["Deleting a CIDR group can break policies.".into()],
+                impact: vec!["Deletes CiliumCIDRGroup partners".into()],
+            }),
+        });
+        let warnings = &state
+            .delete_preview
+            .as_ref()
+            .and_then(|dialog| dialog.preview.as_ref())
+            .unwrap()
+            .warnings;
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("referenced by 1 Cilium policy")
+                    && warning.contains("CiliumNetworkPolicy-prod/allow-dns")),
+            "{warnings:?}"
+        );
+
+        state.confirm_delete_resource(EditableKind::CiliumPodIPPool, "", "default");
+        let request = state.delete_preview.as_ref().unwrap().request;
+        state.apply(Update::DeletePreviewResult {
+            request,
+            result: Ok(ManifestDeletePreview {
+                kind: EditableKind::CiliumPodIPPool,
+                namespace: String::new(),
+                name: "default".into(),
+                yaml: "apiVersion: cilium.io/v2alpha1\nkind: CiliumPodIPPool\n".into(),
+                warnings: vec!["Deleting a pod IP pool can strand pod IPs.".into()],
+                impact: vec!["Deletes CiliumPodIPPool default".into()],
+            }),
+        });
+        let warnings = &state
+            .delete_preview
+            .as_ref()
+            .and_then(|dialog| dialog.preview.as_ref())
+            .unwrap()
+            .warnings;
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("only Cilium pod IP pool")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn cilium_phase4_editor_rejects_pool_cidr_overlaps() {
+        let (mut state, _commands) = test_state_with_commands();
+        state.apply(Update::Cilium(Some(cilium_snapshot())));
+        state.selected_namespace = Some("prod".into());
+
+        state.create_manifest(EditableKind::CiliumLoadBalancerIPPool, "");
+        let yaml = state
+            .manifest_editor
+            .as_ref()
+            .unwrap()
+            .yaml_text
+            .text
+            .clone();
+        state.manifest_editor.as_mut().unwrap().yaml_text.text = yaml
+            .replace("name: \"\"", "name: new-lb")
+            .replace("192.0.2.0/24", "192.0.2.128/25");
+        assert!(!state.validate_manifest_editor_input());
+        let error = state
+            .manifest_editor
+            .as_ref()
+            .unwrap()
+            .error
+            .clone()
+            .unwrap();
+        assert!(
+            error.contains("CiliumLoadBalancerIPPool CIDR 192.0.2.128/25")
+                && error.contains("lb-pool"),
+            "{error}"
+        );
+        state.manifest_editor.as_mut().unwrap().yaml_text.text =
+            yaml.replace("name: \"\"", "name: new-lb").replace(
+                "    - cidr: 192.0.2.0/24",
+                "    - cidr: 198.51.100.0/24\n    - cidr: 198.51.100.0/25",
+            );
+        assert!(!state.validate_manifest_editor_input());
+        assert!(
+            state
+                .manifest_editor
+                .as_ref()
+                .unwrap()
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("another CIDR in this manifest"))
+        );
+
+        state.manifest_editor = None;
+        state.create_manifest(EditableKind::CiliumPodIPPool, "");
+        let yaml = state
+            .manifest_editor
+            .as_ref()
+            .unwrap()
+            .yaml_text
+            .text
+            .clone();
+        state.manifest_editor.as_mut().unwrap().yaml_text.text = yaml
+            .replace("name: \"\"", "name: new-pods")
+            .replace("10.0.0.0/16", "10.245.128.0/17");
+        assert!(!state.validate_manifest_editor_input());
+        let error = state
+            .manifest_editor
+            .as_ref()
+            .unwrap()
+            .error
+            .clone()
+            .unwrap();
+        assert!(
+            error.contains("CiliumPodIPPool CIDR 10.245.128.0/17") && error.contains("default"),
+            "{error}"
+        );
+        // Editing the existing pool with the same CIDR is allowed.
+        state.manifest_editor.as_mut().unwrap().yaml_text.text = yaml
+            .replace("name: \"\"", "name: default")
+            .replace("10.0.0.0/16", "10.245.0.0/16");
+        assert!(state.validate_manifest_editor_input());
+    }
+
+    #[test]
+    fn cilium_phase4_cidr_group_edit_preview_lists_references() {
+        let mut state = test_state();
+        let mut snapshot = cilium_snapshot();
+        snapshot.policies[0].specs[0]
+            .ingress
+            .allow
+            .push("L3 fromCIDRSet: cidrGroupRef=partners".into());
+        state.apply(Update::Cilium(Some(snapshot)));
+        state.edit_manifest(EditableKind::CiliumCIDRGroup, "", "partners");
+        let request = state.manifest_request;
+        let preview = ManifestEditPreview::for_test(
+            EditableKind::CiliumCIDRGroup,
+            "",
+            "partners",
+            "--- live\n+++ dry-run\n@@\n-    - 10.0.0.0/24\n+    - 10.0.0.0/24\n+    - 10.0.1.0/24\n",
+        );
+        state.apply(Update::ManifestEditResult {
+            request,
+            result: Ok(preview),
+        });
+        let warnings = &state
+            .manifest_editor
+            .as_ref()
+            .unwrap()
+            .preview
+            .as_ref()
+            .unwrap()
+            .warnings;
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("referenced by 1 Cilium policy")
+                    && warning.contains("CiliumNetworkPolicy-prod/allow-dns")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn cilium_phase4_delete_preview_overlay_confirms() {
+        let (mut state, mut commands) = test_state_with_commands();
+        state.apply(Update::Cilium(Some(cilium_snapshot())));
+        state.active_tab = NavTab::Cilium;
+        state.confirm_delete_resource(EditableKind::CiliumCIDRGroup, "", "partners");
+        let request = state.delete_preview.as_ref().unwrap().request;
+        let _ = commands.try_recv();
+        let mut preview = ManifestDeletePreview {
+            kind: EditableKind::CiliumCIDRGroup,
+            namespace: String::new(),
+            name: "partners".into(),
+            yaml: "apiVersion: cilium.io/v2\nkind: CiliumCIDRGroup\nmetadata:\n  name: partners\n"
+                .into(),
+            warnings: vec!["Deleting a CIDR group can break policies that reference it.".into()],
+            impact: vec!["Deletes CiliumCIDRGroup partners".into()],
+        };
+        preview
+            .warnings
+            .push("CIDR group is referenced by 1 Cilium policy.".into());
+        state.apply(Update::DeletePreviewResult {
+            request,
+            result: Ok(preview),
+        });
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::ui::views::root_view,
+            (1400.0, 1400.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.3);
+        assert!(rt.find("delete-impact-summary").is_some());
+        assert!(rt.find("delete-risk-warnings").is_some());
+        assert!(rt.find("confirm-delete-preview").is_some());
+        let (x, y) = rt.find("confirm-delete-preview").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            UiEvent::DeleteResource { kind: EditableKind::CiliumCIDRGroup, namespace, name }
+                if namespace.is_empty() && name == "partners"
+        ));
+        assert!(rt.state.delete_preview.is_none());
     }
 }

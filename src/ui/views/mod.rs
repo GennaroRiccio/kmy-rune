@@ -680,7 +680,7 @@ fn confirm_overlays(s: &AppState, t: &tok::Theme) -> Vec<El> {
     layer
 }
 
-/// Kit dialog reviewing a Calico delete dry-run before the real delete.
+/// Kit dialog reviewing a Calico or Cilium delete dry-run before the real delete.
 fn delete_preview_overlays(s: &AppState, t: &tok::Theme) -> Vec<El> {
     let Some(state) = s.delete_preview.as_ref() else {
         return Vec::new();

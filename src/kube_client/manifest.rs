@@ -533,7 +533,7 @@ impl KubeClient {
             .header("live", "dry-run")
             .to_string();
         let mut warnings = calico_warnings(kind, &name);
-        warnings.extend(cilium_warnings(kind, &name));
+        warnings.extend(cilium_warnings(kind, &name, &edited));
         let impact = change_impact(kind, namespace, &name, &patch, false);
         Ok(ManifestEditPreview {
             kind,
@@ -583,7 +583,7 @@ impl KubeClient {
             .header("new", "dry-run")
             .to_string();
         let mut warnings = calico_warnings(kind, &name);
-        warnings.extend(cilium_warnings(kind, &name));
+        warnings.extend(cilium_warnings(kind, &name, &object));
         let impact = change_impact(kind, namespace, &name, &object, true);
         Ok(ManifestEditPreview {
             kind,
@@ -1095,8 +1095,8 @@ fn calico_warnings(kind: EditableKind, name: &str) -> Vec<String> {
     }
 }
 
-fn cilium_warnings(kind: EditableKind, _name: &str) -> Vec<String> {
-    match kind {
+fn cilium_warnings(kind: EditableKind, _name: &str, object: &Value) -> Vec<String> {
+    let mut warnings = match kind {
         EditableKind::CiliumNetworkPolicy => vec![
             "Cilium network policy changes can alter traffic enforcement for matching endpoints. Review selectors, rule order, deny rules and default-deny settings."
                 .into(),
@@ -1120,7 +1120,119 @@ fn cilium_warnings(kind: EditableKind, _name: &str) -> Vec<String> {
             "L2 announcement policy changes can affect Service reachability on the network.".into(),
         ],
         _ => Vec::new(),
+    };
+    if !kind.is_cilium() {
+        return warnings;
     }
+    let spec = object.get("spec").filter(|value| value.is_object());
+    match kind {
+        EditableKind::CiliumNetworkPolicy | EditableKind::CiliumClusterwideNetworkPolicy => {
+            let mut specs: Vec<&Value> = Vec::new();
+            if let Some(spec) = spec {
+                specs.push(spec);
+            }
+            if let Some(list) = object.get("specs").and_then(Value::as_array) {
+                specs.extend(list.iter());
+            }
+            let mut empty_selector = false;
+            let mut disabled_directions = Vec::new();
+            for rule in specs.into_iter().filter(|rule| rule.is_object()) {
+                let selector = rule.get("endpointSelector");
+                let has_node_selector = rule
+                    .get("nodeSelector")
+                    .is_some_and(|value| !value.is_null());
+                if !has_node_selector
+                    && selector
+                        .and_then(Value::as_object)
+                        .is_some_and(serde_json::Map::is_empty)
+                {
+                    empty_selector = true;
+                }
+                if let Some(enable) = rule.get("enableDefaultDeny").and_then(Value::as_object) {
+                    for direction in ["ingress", "egress"] {
+                        if enable.get(direction) == Some(&Value::Bool(false))
+                            && !disabled_directions.contains(&direction)
+                        {
+                            disabled_directions.push(direction);
+                        }
+                    }
+                }
+            }
+            if empty_selector {
+                warnings.push(
+                    "A policy spec has an empty endpointSelector and selects every endpoint in scope."
+                        .into(),
+                );
+            }
+            if !disabled_directions.is_empty() {
+                warnings.push(format!(
+                    "Policy explicitly disables default-deny for {}; unmatched traffic in that direction may be allowed.",
+                    disabled_directions.join(" and ")
+                ));
+            }
+        }
+        EditableKind::CiliumCIDRGroup => {
+            if let Some(spec) = spec
+                && spec
+                    .get("externalCIDRs")
+                    .and_then(Value::as_array)
+                    .is_none_or(|cidrs| cidrs.is_empty())
+            {
+                warnings.push(
+                    "CIDR group has no externalCIDRs; rules referencing it match no CIDRs.".into(),
+                );
+            }
+        }
+        EditableKind::CiliumLoadBalancerIPPool => {
+            if let Some(spec) = spec {
+                if spec
+                    .get("blocks")
+                    .and_then(Value::as_array)
+                    .is_none_or(|blocks| blocks.is_empty())
+                {
+                    warnings.push(
+                        "Load balancer IP pool defines no blocks; it will not allocate addresses."
+                            .into(),
+                    );
+                }
+                if spec.get("allowFirstLastIPs").and_then(Value::as_str) == Some("Yes") {
+                    warnings.push(
+                        "allowFirstLastIPs is Yes; network, broadcast or reserved addresses in pool blocks may be allocated."
+                            .into(),
+                    );
+                }
+                if spec.get("disabled").and_then(Value::as_bool) == Some(true) {
+                    warnings.push(
+                        "Pool is disabled; no addresses will be allocated while disabled.".into(),
+                    );
+                }
+            }
+        }
+        EditableKind::CiliumPodIPPool => {
+            if let Some(spec) = spec
+                && (spec.get("allowFirstIP").and_then(Value::as_bool) == Some(true)
+                    || spec.get("allowLastIP").and_then(Value::as_bool) == Some(true))
+            {
+                warnings.push(
+                    "allowFirstIP or allowLastIP is enabled; network or broadcast addresses may be assigned to pods."
+                        .into(),
+                );
+            }
+        }
+        EditableKind::CiliumL2AnnouncementPolicy => {
+            if let Some(spec) = spec
+                && spec.get("loadBalancerIPs").and_then(Value::as_bool) == Some(false)
+                && spec.get("externalIPs").and_then(Value::as_bool) == Some(false)
+            {
+                warnings.push(
+                    "L2 announcement policy disables both loadBalancerIPs and externalIPs; it will not announce any addresses."
+                        .into(),
+                );
+            }
+        }
+        _ => {}
+    }
+    warnings
 }
 
 fn cilium_delete_warnings(kind: EditableKind, _name: &str) -> Vec<String> {
@@ -2661,5 +2773,181 @@ spec:
                 "{invalid}"
             );
         }
+    }
+
+    #[test]
+    fn cilium_warnings_flag_risky_manifest_shapes() {
+        let draft = |kind: &str, api: &str, spec: &str| {
+            format!("apiVersion: {api}\nkind: {kind}\nmetadata:\n  name: demo\nspec:\n{spec}")
+        };
+        let policy = draft(
+            "CiliumNetworkPolicy",
+            "cilium.io/v2",
+            "  endpointSelector: {}\n  enableDefaultDeny:\n    ingress: false\n  ingress:\n    - {}\n",
+        )
+        .replace("  name: demo\n", "  name: demo\n  namespace: prod\n");
+        let (_, object) =
+            parse_manifest_create(EditableKind::CiliumNetworkPolicy, "prod", &policy).unwrap();
+        let warnings = cilium_warnings(EditableKind::CiliumNetworkPolicy, "demo", &object);
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("empty endpointSelector")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("disables default-deny for ingress")),
+            "{warnings:?}"
+        );
+
+        let group = "apiVersion: cilium.io/v2\nkind: CiliumCIDRGroup\nmetadata:\n  name: demo\nspec:\n  externalCIDRs: []\n";
+        let (_, object) = parse_manifest_create(EditableKind::CiliumCIDRGroup, "", group).unwrap();
+        assert!(
+            cilium_warnings(EditableKind::CiliumCIDRGroup, "demo", &object)
+                .iter()
+                .any(|warning| warning.contains("no externalCIDRs"))
+        );
+
+        let lb = draft(
+            "CiliumLoadBalancerIPPool",
+            "cilium.io/v2",
+            "  blocks: []\n  allowFirstLastIPs: Yes\n  disabled: true\n",
+        );
+        let (_, object) =
+            parse_manifest_create(EditableKind::CiliumLoadBalancerIPPool, "", &lb).unwrap();
+        let warnings = cilium_warnings(EditableKind::CiliumLoadBalancerIPPool, "demo", &object);
+        assert!(
+            warnings.iter().any(|w| w.contains("no blocks")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("allowFirstLastIPs")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("disabled")),
+            "{warnings:?}"
+        );
+
+        let pod_pool = draft(
+            "CiliumPodIPPool",
+            "cilium.io/v2alpha1",
+            "  ipv4:\n    cidrs:\n      - 10.0.0.0/16\n    maskSize: 24\n  allowFirstIP: true\n",
+        );
+        let (_, object) =
+            parse_manifest_create(EditableKind::CiliumPodIPPool, "", &pod_pool).unwrap();
+        assert!(
+            cilium_warnings(EditableKind::CiliumPodIPPool, "demo", &object)
+                .iter()
+                .any(|warning| warning.contains("allowFirstIP"))
+        );
+
+        let l2 = draft(
+            "CiliumL2AnnouncementPolicy",
+            "cilium.io/v2alpha1",
+            "  interfaces:\n    - eth0\n  loadBalancerIPs: false\n  externalIPs: false\n",
+        );
+        let (_, object) =
+            parse_manifest_create(EditableKind::CiliumL2AnnouncementPolicy, "", &l2).unwrap();
+        assert!(
+            cilium_warnings(EditableKind::CiliumL2AnnouncementPolicy, "demo", &object)
+                .iter()
+                .any(|warning| warning.contains("will not announce"))
+        );
+    }
+
+    #[tokio::test]
+    async fn cilium_delete_preview_runs_server_side_dry_run() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = kube::Client::try_from(kube::Config::new(url.parse().unwrap())).unwrap();
+        let kube = KubeClient::from_client(client);
+        let server = tokio::spawn(async move {
+            for step in 0..2 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(socket);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                if step == 0 {
+                    assert!(
+                        line.starts_with("GET /apis/cilium.io/v2/ciliumcidrgroups/partners"),
+                        "{line}"
+                    );
+                } else {
+                    assert!(
+                        line.starts_with("DELETE /apis/cilium.io/v2/ciliumcidrgroups/partners"),
+                        "{line}"
+                    );
+                }
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(size) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = size.trim().parse().unwrap();
+                    }
+                }
+                if step == 1 {
+                    let mut body = vec![0; length];
+                    stream.read_exact(&mut body).await.unwrap();
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(&body).unwrap()["dryRun"],
+                        json!(["All"])
+                    );
+                }
+                let body = if step == 0 {
+                    json!({
+                        "apiVersion": "cilium.io/v2",
+                        "kind": "CiliumCIDRGroup",
+                        "metadata": {"name": "partners", "resourceVersion": "9"},
+                        "spec": {"externalCIDRs": ["10.0.0.0/24"]}
+                    })
+                    .to_string()
+                } else {
+                    json!({
+                        "apiVersion": "v1",
+                        "kind": "Status",
+                        "metadata": {},
+                        "status": "Success",
+                        "code": 200
+                    })
+                    .to_string()
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                stream
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        let preview = kube
+            .preview_delete_resource(EditableKind::CiliumCIDRGroup, "", "partners")
+            .await
+            .unwrap();
+        assert!(preview.yaml.contains("kind: CiliumCIDRGroup"));
+        assert!(preview.yaml.contains("10.0.0.0/24"));
+        assert!(
+            preview
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("Deleting a CIDR group"))
+        );
+        assert!(
+            preview
+                .impact
+                .iter()
+                .any(|line| line.contains("Deletes CiliumCIDRGroup partners"))
+        );
+        server.await.unwrap();
     }
 }
