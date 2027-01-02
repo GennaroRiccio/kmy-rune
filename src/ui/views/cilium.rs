@@ -1,5 +1,7 @@
-//! Read-only Cilium overview: configuration, component pods, nodes/IPAM,
-//! endpoints/identities, policies and optional Cilium CRDs.
+//! Cilium overview: configuration, component pods, nodes/IPAM,
+//! endpoints/identities, policies and optional Cilium CRDs. Supported CRDs can
+//! be edited through the shared dry-run manifest editor; internal Cilium
+//! resources remain read-only.
 
 use rune::tok::{self, type_};
 use rune::{El, col, el, row, text};
@@ -8,11 +10,13 @@ use crate::kube_client::cilium::{
     CiliumCidrGroupSummary, CiliumEndpointSummary, CiliumL2AnnouncementSummary, CiliumNodeSummary,
     CiliumPolicySummary, CiliumPoolSummary,
 };
+use crate::kube_client::manifest::EditableKind;
 use crate::ui::components::{
     age, button, card, cell, cell_muted, pill, section_title, table_header,
 };
 use crate::ui::state::AppState;
 use crate::ui::theme;
+use crate::ui::views::manifest::{create_button, delete_button, edit_button};
 
 pub fn view(s: &AppState, t: &tok::Theme) -> El {
     let Some(snapshot) = &s.cilium else {
@@ -37,7 +41,11 @@ pub fn view(s: &AppState, t: &tok::Theme) -> El {
                         .color(t.text)
                         .padding(tok::space::S2),
                 )
-                .child(pill("read-only overview", theme::info()))
+                .child(if s.cilium_editing_available() {
+                    pill("safe edits · dry-run", theme::good())
+                } else {
+                    pill("read-only overview", theme::info())
+                })
                 .child(el().grow(1.0))
                 .child(
                     text(format!(
@@ -229,6 +237,7 @@ fn nodes_section(s: &AppState, t: &tok::Theme) -> El {
             rows.len(),
             rows.len(),
             "CiliumNode allocation state",
+            None,
             t,
         ))
         .child(table_header(
@@ -279,6 +288,7 @@ fn endpoints_section(s: &AppState, t: &tok::Theme) -> El {
             rows.len(),
             rows.len(),
             &hint,
+            None,
             t,
         ))
         .child(table_header(
@@ -346,6 +356,24 @@ fn policies_section(s: &AppState, t: &tok::Theme) -> El {
         .filtered_cilium_policies()
         .map(|policy| policy_row(policy, s, t))
         .collect();
+    let mut creates = row().items_center().gap(tok::space::S2);
+    let mut has_create = false;
+    if s.cilium_kind_editable(EditableKind::CiliumNetworkPolicy) {
+        creates = creates.child(create_button(
+            EditableKind::CiliumNetworkPolicy,
+            s.selected_namespace.as_deref().unwrap_or("default"),
+            t,
+        ));
+        has_create = true;
+    }
+    if s.cilium_kind_editable(EditableKind::CiliumClusterwideNetworkPolicy) {
+        creates = creates.child(create_button(
+            EditableKind::CiliumClusterwideNetworkPolicy,
+            "",
+            t,
+        ));
+        has_create = true;
+    }
     col()
         .w_full()
         .gap(tok::space::S1)
@@ -354,6 +382,7 @@ fn policies_section(s: &AppState, t: &tok::Theme) -> El {
             rows.len(),
             policies.len(),
             "Select a policy to inspect rules · Cluster policies remain visible across namespaces",
+            has_create.then_some(creates),
             t,
         ))
         .child(table_header(
@@ -422,13 +451,16 @@ fn policy_row(policy: &CiliumPolicySummary, s: &AppState, t: &tok::Theme) -> El 
         ))
         .child(cell_muted(age(policy.age_secs), 55.0, t));
     if selected {
-        col().w_full().child(line).child(policy_detail(policy, t))
+        col()
+            .w_full()
+            .child(line)
+            .child(policy_detail(policy, s, t))
     } else {
         line
     }
 }
 
-fn policy_detail(policy: &CiliumPolicySummary, t: &tok::Theme) -> El {
+fn policy_detail(policy: &CiliumPolicySummary, s: &AppState, t: &tok::Theme) -> El {
     let note = |message: String, color| {
         text(message)
             .w_full()
@@ -441,10 +473,29 @@ fn policy_detail(policy: &CiliumPolicySummary, t: &tok::Theme) -> El {
         .as_ref()
         .map(|ns| format!("namespace {ns}"))
         .unwrap_or_else(|| "cluster".into());
+    let mut header = row().w_full().items_center().child(
+        text(format!("{} · {} · {scope}", policy.kind, policy.name))
+            .grow(1.0)
+            .min_w(0.0)
+            .wrap_anywhere()
+            .font(type_::BODY)
+            .color(t.text),
+    );
+    if let Some(kind) = EditableKind::from_cilium_policy_kind(&policy.kind)
+        && s.cilium_kind_editable(kind)
+    {
+        let namespace = policy.namespace.as_deref().unwrap_or("");
+        header = header
+            .child(edit_button(kind, namespace, &policy.name, t))
+            .child(delete_button(kind, namespace, &policy.name, t));
+    }
+    header = header.child(
+        button("Close", t)
+            .key("cilium-policy-close")
+            .on_press(|st: &mut AppState| st.selected_cilium_policy = None),
+    );
     let mut panel = card(t).w_full().key("cilium-policy-detail").gap(tok::space::S2)
-        .child(row().w_full().items_center()
-            .child(text(format!("{} · {} · {scope}",policy.kind,policy.name)).grow(1.0).min_w(0.0).wrap_anywhere().font(type_::BODY).color(t.text))
-            .child(button("Close",t).key("cilium-policy-close").on_press(|st: &mut AppState| st.selected_cilium_policy = None)))
+        .child(header)
         .child(note("Default-deny requires explicit allows for selected targets. Other policies and agent enforcement settings also affect traffic.".into(),t.text_secondary));
     if policy.ingress_deny + policy.egress_deny > 0 {
         panel = panel.child(note(
@@ -522,9 +573,11 @@ fn cidr_groups_section(s: &AppState, t: &tok::Theme) -> El {
         .as_ref()
         .map(|c| c.cidr_groups.as_slice())
         .unwrap_or(&[]);
+    let kind = EditableKind::CiliumCIDRGroup;
+    let editable = s.cilium_kind_editable(kind);
     let rows: Vec<El> = groups
         .iter()
-        .map(|group| cidr_group_row(group, t))
+        .map(|group| cidr_group_row(group, editable, t))
         .collect();
     col()
         .w_full()
@@ -534,15 +587,17 @@ fn cidr_groups_section(s: &AppState, t: &tok::Theme) -> El {
             rows.len(),
             rows.len(),
             "CiliumCIDRGroup",
+            editable.then(|| create_button(kind, "", t)),
             t,
         ))
-        .child(table_header(
+        .child(table_header_with_actions(
             &[
                 ("Name", 200.0),
                 ("CIDRs", 500.0),
                 ("Count", 70.0),
                 ("Age", 60.0),
             ],
+            editable,
             t,
         ))
         .child(if rows.is_empty() {
@@ -552,8 +607,8 @@ fn cidr_groups_section(s: &AppState, t: &tok::Theme) -> El {
         })
 }
 
-fn cidr_group_row(group: &CiliumCidrGroupSummary, t: &tok::Theme) -> El {
-    row()
+fn cidr_group_row(group: &CiliumCidrGroupSummary, editable: bool, t: &tok::Theme) -> El {
+    let mut line = row()
         .w_full()
         .gap(tok::space::S3)
         .px(tok::space::S3)
@@ -563,33 +618,64 @@ fn cidr_group_row(group: &CiliumCidrGroupSummary, t: &tok::Theme) -> El {
         .child(cell(&group.name, 200.0, t))
         .child(cell_muted(or_unset(&group.cidrs), 500.0, t))
         .child(cell_muted(group.cidrs.len().to_string(), 70.0, t))
-        .child(cell_muted(age(group.age_secs), 60.0, t))
+        .child(cell_muted(age(group.age_secs), 60.0, t));
+    if editable {
+        line = line.child(row_actions(
+            EditableKind::CiliumCIDRGroup,
+            "",
+            &group.name,
+            t,
+        ));
+    }
+    line
 }
 
 fn pool_section(
-    title: &str,
-    hint: &str,
-    key_prefix: &str,
-    empty: &str,
+    s: &AppState,
+    kind: EditableKind,
     pools: &[CiliumPoolSummary],
     t: &tok::Theme,
 ) -> El {
+    let (title, hint, key_prefix, empty) = match kind {
+        EditableKind::CiliumLoadBalancerIPPool => (
+            "Load balancer IP pools",
+            "CiliumLoadBalancerIPPool",
+            "cilium-lb-pool",
+            "No CiliumLoadBalancerIPPool objects found.",
+        ),
+        EditableKind::CiliumPodIPPool => (
+            "Pod IP pools",
+            "CiliumPodIPPool (v2alpha1)",
+            "cilium-pod-pool",
+            "No CiliumPodIPPool objects found.",
+        ),
+        _ => return col(),
+    };
+    let editable = s.cilium_kind_editable(kind);
     let rows: Vec<El> = pools
         .iter()
-        .map(|pool| pool_row(pool, key_prefix, t))
+        .map(|pool| pool_row(pool, key_prefix, editable, kind, t))
         .collect();
     let total = rows.len();
     col()
         .w_full()
         .gap(tok::space::S1)
-        .child(section_heading(title, total, total, hint, t))
-        .child(table_header(
+        .child(section_heading(
+            title,
+            total,
+            total,
+            hint,
+            editable.then(|| create_button(kind, "", t)),
+            t,
+        ))
+        .child(table_header_with_actions(
             &[
                 ("Name", 200.0),
                 ("CIDRs", 400.0),
                 ("Detail", 180.0),
                 ("Age", 60.0),
             ],
+            editable,
             t,
         ))
         .child(if rows.is_empty() {
@@ -605,14 +691,7 @@ fn lb_pools_section(s: &AppState, t: &tok::Theme) -> El {
         .as_ref()
         .map(|c| c.lb_ip_pools.as_slice())
         .unwrap_or(&[]);
-    pool_section(
-        "Load balancer IP pools",
-        "CiliumLoadBalancerIPPool",
-        "cilium-lb-pool",
-        "No CiliumLoadBalancerIPPool objects found.",
-        pools,
-        t,
-    )
+    pool_section(s, EditableKind::CiliumLoadBalancerIPPool, pools, t)
 }
 
 fn pod_pools_section(s: &AppState, t: &tok::Theme) -> El {
@@ -621,18 +700,17 @@ fn pod_pools_section(s: &AppState, t: &tok::Theme) -> El {
         .as_ref()
         .map(|c| c.pod_ip_pools.as_slice())
         .unwrap_or(&[]);
-    pool_section(
-        "Pod IP pools",
-        "CiliumPodIPPool (v2alpha1)",
-        "cilium-pod-pool",
-        "No CiliumPodIPPool objects found.",
-        pools,
-        t,
-    )
+    pool_section(s, EditableKind::CiliumPodIPPool, pools, t)
 }
 
-fn pool_row(pool: &CiliumPoolSummary, key_prefix: &str, t: &tok::Theme) -> El {
-    row()
+fn pool_row(
+    pool: &CiliumPoolSummary,
+    key_prefix: &str,
+    editable: bool,
+    kind: EditableKind,
+    t: &tok::Theme,
+) -> El {
+    let mut line = row()
         .w_full()
         .gap(tok::space::S3)
         .px(tok::space::S3)
@@ -646,7 +724,11 @@ fn pool_row(pool: &CiliumPoolSummary, key_prefix: &str, t: &tok::Theme) -> El {
             180.0,
             t,
         ))
-        .child(cell_muted(age(pool.age_secs), 60.0, t))
+        .child(cell_muted(age(pool.age_secs), 60.0, t));
+    if editable {
+        line = line.child(row_actions(kind, "", &pool.name, t));
+    }
+    line
 }
 
 fn l2_announcements_section(s: &AppState, t: &tok::Theme) -> El {
@@ -655,9 +737,11 @@ fn l2_announcements_section(s: &AppState, t: &tok::Theme) -> El {
         .as_ref()
         .map(|c| c.l2_announcement_policies.as_slice())
         .unwrap_or(&[]);
+    let kind = EditableKind::CiliumL2AnnouncementPolicy;
+    let editable = s.cilium_kind_editable(kind);
     let rows: Vec<El> = policies
         .iter()
-        .map(|policy| l2_announcement_row(policy, t))
+        .map(|policy| l2_announcement_row(policy, editable, t))
         .collect();
     let total = rows.len();
     col()
@@ -668,9 +752,10 @@ fn l2_announcements_section(s: &AppState, t: &tok::Theme) -> El {
             total,
             total,
             "CiliumL2AnnouncementPolicy (v2alpha1)",
+            editable.then(|| create_button(kind, "", t)),
             t,
         ))
-        .child(table_header(
+        .child(table_header_with_actions(
             &[
                 ("Name", 200.0),
                 ("Interfaces", 240.0),
@@ -678,6 +763,7 @@ fn l2_announcements_section(s: &AppState, t: &tok::Theme) -> El {
                 ("External IPs", 100.0),
                 ("Age", 60.0),
             ],
+            editable,
             t,
         ))
         .child(if rows.is_empty() {
@@ -687,8 +773,8 @@ fn l2_announcements_section(s: &AppState, t: &tok::Theme) -> El {
         })
 }
 
-fn l2_announcement_row(policy: &CiliumL2AnnouncementSummary, t: &tok::Theme) -> El {
-    row()
+fn l2_announcement_row(policy: &CiliumL2AnnouncementSummary, editable: bool, t: &tok::Theme) -> El {
+    let mut line = row()
         .w_full()
         .gap(tok::space::S3)
         .px(tok::space::S3)
@@ -711,11 +797,46 @@ fn l2_announcement_row(policy: &CiliumL2AnnouncementSummary, t: &tok::Theme) -> 
             100.0,
             t,
         ))
-        .child(cell_muted(age(policy.age_secs), 60.0, t))
+        .child(cell_muted(age(policy.age_secs), 60.0, t));
+    if editable {
+        line = line.child(row_actions(
+            EditableKind::CiliumL2AnnouncementPolicy,
+            "",
+            &policy.name,
+            t,
+        ));
+    }
+    line
 }
 
-fn section_heading(title: &str, shown: usize, total: usize, hint: &str, t: &tok::Theme) -> El {
+fn row_actions(kind: EditableKind, namespace: &str, name: &str, t: &tok::Theme) -> El {
     row()
+        .w(200.0)
+        .items_center()
+        .gap(tok::space::S2)
+        .child(edit_button(kind, namespace, name, t))
+        .child(delete_button(kind, namespace, name, t))
+}
+
+fn table_header_with_actions(columns: &[(&str, f32)], actions: bool, t: &tok::Theme) -> El {
+    if actions {
+        let mut columns = columns.to_vec();
+        columns.push(("Actions", 200.0));
+        table_header(&columns, t)
+    } else {
+        table_header(columns, t)
+    }
+}
+
+fn section_heading(
+    title: &str,
+    shown: usize,
+    total: usize,
+    hint: &str,
+    action: Option<El>,
+    t: &tok::Theme,
+) -> El {
+    let mut heading = row()
         .w_full()
         .items_center()
         .gap(tok::space::S3)
@@ -735,7 +856,11 @@ fn section_heading(title: &str, shown: usize, total: usize, hint: &str, t: &tok:
             text(hint.to_string())
                 .font(type_::LABEL)
                 .color(t.text_secondary),
-        )
+        );
+    if let Some(action) = action {
+        heading = heading.child(action);
+    }
+    heading
 }
 
 fn stacked(rows: Vec<El>) -> El {

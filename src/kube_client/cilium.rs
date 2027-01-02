@@ -1,9 +1,10 @@
 //! Cilium summaries (nodes, endpoints, identities, policies, pools and
-//! agent configuration) for the read-only overview.
+//! agent configuration) for the Cilium overview.
 //!
 //! Cilium exposes its public resources directly as `cilium.io` CRDs. Reads
 //! use the dynamic client so optional CRDs (and unstable `v2alpha1` kinds)
-//! can be absent without breaking the rest of the snapshot.
+//! can be absent without breaking the rest of the snapshot. Supported CRDs
+//! are written through the shared dry-run manifest CRUD path in `manifest.rs`.
 
 use std::collections::BTreeMap;
 

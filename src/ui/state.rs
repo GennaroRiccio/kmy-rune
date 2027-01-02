@@ -1318,7 +1318,7 @@ impl AppState {
         let _ = self.cmd_tx.send(event);
     }
 
-    /// Validate the YAML buffer and Calico-specific cross-resource constraints.
+    /// Validate the YAML buffer and provider-specific constraints.
     pub(crate) fn validate_manifest_editor_input(&mut self) -> bool {
         let Some((kind, namespace, name, yaml)) = self.manifest_editor.as_ref().map(|e| {
             (
@@ -1330,7 +1330,7 @@ impl AppState {
         }) else {
             return false;
         };
-        if !kind.is_calico() {
+        if !kind.is_calico() && !kind.is_cilium() {
             return true;
         }
         let validation =
@@ -1361,7 +1361,7 @@ impl AppState {
     }
 
     pub(crate) fn edit_manifest(&mut self, kind: EditableKind, namespace: &str, name: &str) {
-        if !self.calico_write_allowed(kind) {
+        if !self.calico_write_allowed(kind) || !self.cilium_write_allowed(kind) {
             return;
         }
         self.manifest_request += 1;
@@ -1377,7 +1377,7 @@ impl AppState {
 
     /// Open an empty template editor for a new supported resource.
     pub(crate) fn create_manifest(&mut self, kind: EditableKind, namespace: &str) {
-        if !self.calico_write_allowed(kind) {
+        if !self.calico_write_allowed(kind) || !self.cilium_write_allowed(kind) {
             return;
         }
         if !kind.supports_create() {
@@ -1396,7 +1396,7 @@ impl AppState {
         namespace: &str,
         name: &str,
     ) {
-        if !self.calico_write_allowed(kind) {
+        if !self.calico_write_allowed(kind) || !self.cilium_write_allowed(kind) {
             return;
         }
         if !kind.supports_delete() {
@@ -2245,6 +2245,50 @@ impl AppState {
             .as_ref()
             .and_then(|snapshot| snapshot.v3.notice())
             .unwrap_or_else(|| "Calico editing is disabled".into());
+        self.push_toast(false, message);
+        false
+    }
+
+    /// Whether any editable Cilium CRD was listed successfully.
+    pub fn cilium_editing_available(&self) -> bool {
+        self.cilium.as_ref().is_some_and(|snapshot| {
+            [
+                EditableKind::CiliumNetworkPolicy,
+                EditableKind::CiliumClusterwideNetworkPolicy,
+                EditableKind::CiliumCIDRGroup,
+                EditableKind::CiliumLoadBalancerIPPool,
+                EditableKind::CiliumPodIPPool,
+                EditableKind::CiliumL2AnnouncementPolicy,
+            ]
+            .iter()
+            .any(|kind| snapshot.kind_available(kind.label()))
+        })
+    }
+
+    /// Whether edits for this Cilium kind are enabled by the current snapshot.
+    pub fn cilium_kind_editable(&self, kind: EditableKind) -> bool {
+        kind.is_cilium()
+            && self
+                .cilium
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.kind_available(kind.label()))
+    }
+
+    fn cilium_write_allowed(&mut self, kind: EditableKind) -> bool {
+        if !kind.is_cilium() || self.cilium_kind_editable(kind) {
+            return true;
+        }
+        let message = match self.cilium.as_ref() {
+            Some(snapshot) if !snapshot.access_warnings.is_empty() => format!(
+                "Cilium editing is disabled for {}: the CRD or API version is unavailable, or list access was denied. See the partial Cilium view warnings.",
+                kind.label()
+            ),
+            Some(_) => format!(
+                "Cilium editing is disabled for {}: the CRD or API version is not available.",
+                kind.label()
+            ),
+            None => "Cilium editing is disabled: no Cilium CRDs were detected.".into(),
+        };
         self.push_toast(false, message);
         false
     }
@@ -5973,7 +6017,13 @@ mod tests {
             available_kinds: vec![
                 "CiliumNode".into(),
                 "CiliumNetworkPolicy".into(),
+                "CiliumClusterwideNetworkPolicy".into(),
                 "CiliumEndpoint".into(),
+                "CiliumIdentity".into(),
+                "CiliumCIDRGroup".into(),
+                "CiliumPodIPPool".into(),
+                "CiliumLoadBalancerIPPool".into(),
+                "CiliumL2AnnouncementPolicy".into(),
             ],
             access_warnings: Vec::new(),
         }
@@ -6122,7 +6172,7 @@ mod tests {
             .collect();
         for expected in [
             "Cilium",
-            "read-only overview",
+            "safe edits · dry-run",
             "Partial Cilium view",
             warning,
             "generic-veth",
@@ -6154,5 +6204,168 @@ mod tests {
             assert!(rt.find(key).is_some(), "missing key {key}");
         }
         assert!(rt.find("cilium-pod-prod/web-0").is_none());
+    }
+
+    #[test]
+    fn cilium_phase3_view_offers_editing_for_available_kinds() {
+        let mut state = test_state();
+        state.apply(Update::Cilium(Some(cilium_snapshot())));
+        state.active_tab = NavTab::Cilium;
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::ui::views::root_view,
+            (1700.0, 3200.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.3);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("safe edits · dry-run"))
+        );
+        for key in [
+            "create-CiliumNetworkPolicy",
+            "create-CiliumClusterwideNetworkPolicy",
+            "create-CiliumCIDRGroup",
+            "create-CiliumLoadBalancerIPPool",
+            "create-CiliumPodIPPool",
+            "create-CiliumL2AnnouncementPolicy",
+            "edit-CiliumCIDRGroup:partners",
+            "delete-CiliumCIDRGroup:partners",
+            "edit-CiliumLoadBalancerIPPool:lb-pool",
+            "delete-CiliumLoadBalancerIPPool:lb-pool",
+            "edit-CiliumPodIPPool:default",
+            "delete-CiliumPodIPPool:default",
+            "edit-CiliumL2AnnouncementPolicy:l2-policy",
+            "delete-CiliumL2AnnouncementPolicy:l2-policy",
+        ] {
+            assert!(rt.find(key).is_some(), "missing key {key}");
+        }
+        let (x, y) = rt
+            .find("cilium-policy-CiliumNetworkPolicy-prod/allow-dns")
+            .unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.3);
+        assert!(rt.find("edit-CiliumNetworkPolicy:prod/allow-dns").is_some());
+        assert!(
+            rt.find("delete-CiliumNetworkPolicy:prod/allow-dns")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn cilium_phase3_unavailable_kinds_stay_read_only_and_reject_writes() {
+        let mut state = test_state();
+        let mut snapshot = cilium_snapshot();
+        snapshot.available_kinds = vec!["CiliumNode".into()];
+        state.apply(Update::Cilium(Some(snapshot)));
+        state.active_tab = NavTab::Cilium;
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::ui::views::root_view,
+            (1400.0, 2200.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.3);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("read-only overview"))
+        );
+        for key in [
+            "create-CiliumCIDRGroup",
+            "edit-CiliumCIDRGroup:partners",
+            "delete-CiliumCIDRGroup:partners",
+            "create-CiliumNetworkPolicy",
+        ] {
+            assert!(rt.find(key).is_none(), "unexpected key {key}");
+        }
+
+        let (mut state, mut commands) = test_state_with_commands();
+        let mut snapshot = cilium_snapshot();
+        snapshot.available_kinds = vec!["CiliumNode".into()];
+        state.apply(Update::Cilium(Some(snapshot)));
+        state.create_manifest(EditableKind::CiliumCIDRGroup, "");
+        assert!(state.manifest_editor.is_none());
+        assert!(state.toasts.iter().any(|toast| {
+            !toast.ok
+                && toast
+                    .title
+                    .contains("Cilium editing is disabled for CiliumCIDRGroup")
+        }));
+        state.edit_manifest(EditableKind::CiliumNetworkPolicy, "prod", "allow-dns");
+        assert!(state.manifest_editor.is_none());
+        state.confirm_delete_resource(EditableKind::CiliumCIDRGroup, "", "partners");
+        assert!(state.confirm_dialog.is_none());
+        assert!(state.delete_preview.is_none());
+        assert!(commands.try_recv().is_err());
+        assert!(!state.cilium_editing_available());
+    }
+
+    #[test]
+    fn cilium_phase3_manifest_editor_validates_and_tracks_available_kinds() {
+        let (mut state, mut commands) = test_state_with_commands();
+        let mut snapshot = cilium_snapshot();
+        snapshot.available_kinds = vec!["CiliumNetworkPolicy".into()];
+        state.apply(Update::Cilium(Some(snapshot)));
+        state.selected_namespace = Some("prod".into());
+
+        state.create_manifest(EditableKind::CiliumCIDRGroup, "");
+        assert!(state.manifest_editor.is_none());
+
+        state.create_manifest(EditableKind::CiliumNetworkPolicy, "prod");
+        let editor = state.manifest_editor.as_ref().expect("CNP create editor");
+        assert!(editor.creating);
+        assert!(editor.yaml_text.text.contains("apiVersion: cilium.io/v2"));
+        assert!(editor.yaml_text.text.contains("namespace: prod"));
+        let valid = editor.yaml_text.text.replace("name: \"\"", "name: demo");
+        state.manifest_editor.as_mut().unwrap().yaml_text.text = valid.clone();
+        assert!(state.validate_manifest_editor_input());
+        assert!(state.manifest_editor.as_ref().unwrap().error.is_none());
+
+        let invalid = "apiVersion: cilium.io/v2\nkind: CiliumNetworkPolicy\nmetadata:\n  name: demo\n  namespace: prod\nspec:\n  ingress: []\n";
+        state.manifest_editor.as_mut().unwrap().yaml_text.text = invalid.into();
+        assert!(!state.validate_manifest_editor_input());
+        assert!(
+            state
+                .manifest_editor
+                .as_ref()
+                .unwrap()
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("endpointSelector"))
+        );
+        state.manifest_editor = None;
+
+        state.edit_manifest(EditableKind::CiliumNetworkPolicy, "prod", "allow-dns");
+        assert!(state.manifest_editor.is_some());
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            UiEvent::LoadManifestForEdit { kind: EditableKind::CiliumNetworkPolicy, namespace, name, .. }
+                if namespace == "prod" && name == "allow-dns"
+        ));
+        state.manifest_editor = None;
+
+        state.confirm_delete_resource(EditableKind::CiliumNetworkPolicy, "prod", "allow-dns");
+        assert!(state.delete_preview.is_none());
+        let dialog = state
+            .confirm_dialog
+            .as_ref()
+            .expect("Cilium confirm dialog");
+        assert_eq!(dialog.title, "Delete CiliumNetworkPolicy");
+        assert!(matches!(
+            &dialog.action,
+            ConfirmAction::DeleteResource { kind: EditableKind::CiliumNetworkPolicy, namespace, name }
+                if namespace == "prod" && name == "allow-dns"
+        ));
+        assert!(state.cilium_editing_available());
+        assert!(state.cilium_kind_editable(EditableKind::CiliumNetworkPolicy));
+        assert!(!state.cilium_kind_editable(EditableKind::CiliumCIDRGroup));
+        state.apply(Update::Cilium(Some(cilium_snapshot())));
+        assert!(state.cilium_editing_available());
+        assert!(state.cilium_kind_editable(EditableKind::CiliumCIDRGroup));
     }
 }

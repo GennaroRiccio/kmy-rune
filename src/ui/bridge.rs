@@ -589,6 +589,9 @@ async fn handle_command(
             if result.is_ok() && kind.is_calico() {
                 let mut absent = false;
                 refresh_calico(&backend.kube, &worker.updates, &mut absent).await;
+            } else if result.is_ok() && kind.is_cilium() {
+                let mut absent = false;
+                refresh_cilium(&backend.kube, &worker.updates, &mut absent).await;
             }
             result.map(|()| {
                 format!(
@@ -605,6 +608,9 @@ async fn handle_command(
                     if resource.kind.is_calico() {
                         let mut absent = false;
                         refresh_calico(&backend.kube, &worker.updates, &mut absent).await;
+                    } else if resource.kind.is_cilium() {
+                        let mut absent = false;
+                        refresh_cilium(&backend.kube, &worker.updates, &mut absent).await;
                     }
                     Ok(format!(
                         "{} {} {}",
