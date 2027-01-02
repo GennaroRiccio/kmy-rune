@@ -1322,6 +1322,150 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cilium_core_partial_forbidden_is_recorded_as_access_warning() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = kube::Client::try_from(kube::Config::new(url.parse().unwrap())).unwrap();
+        let kube = KubeClient::from_client(client);
+        let server = tokio::spawn(async move {
+            for _ in 0..LIST_REQUESTS {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(socket);
+                let path = read_request_path(&mut stream).await;
+                let (code, reason, body) = match path.as_str() {
+                    "/apis/cilium.io/v2/ciliumnodes" => (
+                        200,
+                        "OK",
+                        list_body(
+                            "cilium.io/v2",
+                            "CiliumNode",
+                            vec![json!({
+                                "metadata": { "name": "node-1" },
+                                "spec": {
+                                    "addresses": [{ "ip": "10.0.0.5", "type": "InternalIP" }],
+                                    "ipam": { "podCIDRs": ["10.244.0.0/24"] }
+                                }
+                            })],
+                        ),
+                    ),
+                    "/apis/cilium.io/v2/ciliumnetworkpolicies" => (
+                        403,
+                        "Forbidden",
+                        status_body(403, "Forbidden", "ciliumnetworkpolicies is forbidden"),
+                    ),
+                    "/api/v1/namespaces/kube-system/configmaps/cilium-config" => (
+                        404,
+                        "NotFound",
+                        status_body(404, "NotFound", "cilium-config not found"),
+                    ),
+                    _ => (
+                        404,
+                        "NotFound",
+                        status_body(404, "NotFound", "optional CRD not found"),
+                    ),
+                };
+                respond_json(stream.get_mut(), code, reason, &body).await;
+            }
+        });
+
+        let snapshot = kube
+            .list_cilium()
+            .await
+            .unwrap()
+            .expect("one readable core resource keeps Cilium available");
+        assert_eq!(snapshot.nodes.len(), 1);
+        assert!(snapshot.policies.is_empty());
+        assert!(snapshot.config.is_none());
+        assert_eq!(snapshot.available_kinds, vec!["CiliumNode"]);
+        assert_eq!(
+            snapshot.access_warnings.len(),
+            1,
+            "{:?}",
+            snapshot.access_warnings
+        );
+        let warning = &snapshot.access_warnings[0];
+        assert!(warning.contains("CiliumNetworkPolicy"), "{warning}");
+        assert!(warning.contains("403"), "{warning}");
+        assert!(
+            warning.to_ascii_lowercase().contains("forbidden"),
+            "{warning}"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cilium_absent_alpha_kinds_are_skipped_and_config_refusal_warns() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = kube::Client::try_from(kube::Config::new(url.parse().unwrap())).unwrap();
+        let kube = KubeClient::from_client(client);
+        let server = tokio::spawn(async move {
+            for _ in 0..LIST_REQUESTS {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(socket);
+                let path = read_request_path(&mut stream).await;
+                let (code, reason, body) = match path.as_str() {
+                    "/apis/cilium.io/v2/ciliumnodes" => {
+                        (200, "OK", list_body("cilium.io/v2", "CiliumNode", vec![]))
+                    }
+                    "/apis/cilium.io/v2/ciliumnetworkpolicies" => (
+                        200,
+                        "OK",
+                        list_body("cilium.io/v2", "CiliumNetworkPolicy", vec![]),
+                    ),
+                    "/apis/cilium.io/v2/ciliumendpoints" => (
+                        200,
+                        "OK",
+                        list_body("cilium.io/v2", "CiliumEndpoint", vec![]),
+                    ),
+                    "/api/v1/namespaces/kube-system/configmaps/cilium-config" => (
+                        403,
+                        "Forbidden",
+                        status_body(403, "Forbidden", "configmaps is forbidden"),
+                    ),
+                    "/apis/cilium.io/v2alpha1/ciliumpodippools"
+                    | "/apis/cilium.io/v2alpha1/ciliuml2announcementpolicies"
+                    | "/apis/cilium.io/v2/ciliumclusterwidenetworkpolicies"
+                    | "/apis/cilium.io/v2/ciliumidentities"
+                    | "/apis/cilium.io/v2/ciliumcidrgroups"
+                    | "/apis/cilium.io/v2/ciliumloadbalancerippools" => (
+                        404,
+                        "NotFound",
+                        status_body(404, "NotFound", "resource not found"),
+                    ),
+                    other => panic!("unexpected request path {other}"),
+                };
+                respond_json(stream.get_mut(), code, reason, &body).await;
+            }
+        });
+
+        let snapshot = kube
+            .list_cilium()
+            .await
+            .unwrap()
+            .expect("core resources were readable");
+        assert!(snapshot.config.is_none());
+        assert!(snapshot.available_kinds.contains(&"CiliumNode".to_string()));
+        assert!(
+            snapshot
+                .available_kinds
+                .contains(&"CiliumEndpoint".to_string())
+        );
+        assert!(!snapshot.kind_available("CiliumPodIPPool"));
+        assert!(!snapshot.kind_available("CiliumL2AnnouncementPolicy"));
+        assert_eq!(
+            snapshot.access_warnings.len(),
+            1,
+            "{:?}",
+            snapshot.access_warnings
+        );
+        let warning = &snapshot.access_warnings[0];
+        assert!(warning.contains("cilium-config ConfigMap"), "{warning}");
+        assert!(warning.contains("403"), "{warning}");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     #[ignore = "requires a live Cilium cluster via KUBECONFIG or ~/.kube/config"]
     async fn live_cilium_snapshot_reports_cluster_state() {
         let kube = KubeClient::new(None)
@@ -1332,6 +1476,20 @@ mod tests {
             .await
             .expect("list Cilium resources")
             .expect("the live cluster should have Cilium CRDs");
+        assert!(
+            snapshot.kind_available("CiliumNode"),
+            "live Cilium cluster should expose CiliumNode: {:?}",
+            snapshot.available_kinds
+        );
+        assert!(
+            snapshot.kind_available("CiliumNetworkPolicy"),
+            "live Cilium cluster should expose CiliumNetworkPolicy: {:?}",
+            snapshot.available_kinds
+        );
+        assert!(
+            !snapshot.nodes.is_empty(),
+            "live Cilium cluster should report at least one node"
+        );
         eprintln!(
             "live Cilium snapshot: config={:?}, nodes={}, endpoints={}, identities={}, policies={}, cidr_groups={}, pod_ip_pools={}, lb_ip_pools={}, l2_announcements={}, available_kinds={:?}, access_warnings={:?}",
             snapshot
@@ -1349,5 +1507,140 @@ mod tests {
             snapshot.available_kinds,
             snapshot.access_warnings
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a live Cilium cluster via KUBECONFIG or ~/.kube/config and permission to create/delete a temporary namespace and CiliumNetworkPolicy"]
+    async fn live_cilium_manifest_dry_run_roundtrip() {
+        use crate::kube_client::manifest::EditableKind;
+
+        let kube = KubeClient::new(None)
+            .await
+            .expect("connect to the configured Kubernetes cluster");
+        let namespace = format!(
+            "kmy-rune-cilium-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        );
+        kube.create_namespace(&namespace)
+            .await
+            .expect("create temporary namespace");
+
+        let task_kube = kube.clone();
+        let task_namespace = namespace.clone();
+        let outcome = tokio::spawn(async move {
+            let namespace = task_namespace;
+            let yaml = format!(
+                "apiVersion: cilium.io/v2\nkind: CiliumNetworkPolicy\nmetadata:\n  name: smoke-policy\n  namespace: {namespace}\nspec:\n  endpointSelector:\n    matchLabels:\n      app: kmy-rune-smoke\n  ingress:\n    - fromEndpoints:\n        - matchLabels:\n            app: client\n"
+            );
+            let preview = task_kube
+                .preview_manifest_create(EditableKind::CiliumNetworkPolicy, &namespace, &yaml)
+                .await
+                .expect("dry-run create CiliumNetworkPolicy");
+            assert!(preview.creating);
+            assert_eq!(preview.kind, EditableKind::CiliumNetworkPolicy);
+            assert_eq!(preview.name, "smoke-policy");
+            assert!(!preview.diff.is_empty());
+            let applied = task_kube
+                .apply_manifest_edit(preview)
+                .await
+                .expect("create CiliumNetworkPolicy");
+            assert!(applied.creating);
+            assert_eq!(applied.namespace, namespace);
+
+            let mut live = task_kube
+                .get_editable_manifest(
+                    EditableKind::CiliumNetworkPolicy,
+                    &namespace,
+                    "smoke-policy",
+                )
+                .await
+                .expect("read created CiliumNetworkPolicy");
+            assert!(!live.version.is_empty());
+            assert!(live.yaml.contains("smoke-policy"));
+
+            let mut applied = false;
+            for attempt in 0..5 {
+                let edited_yaml = live.yaml.replace("kmy-rune-smoke", "kmy-rune-smoke-v2");
+                assert_ne!(edited_yaml, live.yaml);
+                let edit_preview = task_kube
+                    .preview_manifest_edit(
+                        EditableKind::CiliumNetworkPolicy,
+                        &namespace,
+                        "smoke-policy",
+                        &live,
+                        &edited_yaml,
+                    )
+                    .await
+                    .expect("dry-run edit CiliumNetworkPolicy");
+                assert!(!edit_preview.creating);
+                assert!(edit_preview.diff.contains("kmy-rune-smoke-v2"));
+                match task_kube.apply_manifest_edit(edit_preview).await {
+                    Ok(edit_applied) => {
+                        assert!(!edit_applied.creating);
+                        applied = true;
+                        break;
+                    }
+                    Err(error) if attempt < 4 && error.to_string().contains("409") => {
+                        live = task_kube
+                            .get_editable_manifest(
+                                EditableKind::CiliumNetworkPolicy,
+                                &namespace,
+                                "smoke-policy",
+                            )
+                            .await
+                            .expect("refresh CiliumNetworkPolicy after conflict");
+                    }
+                    Err(error) => panic!("apply CiliumNetworkPolicy edit: {error}"),
+                }
+            }
+            assert!(applied, "edit should apply after refreshing on conflicts");
+            let updated = task_kube
+                .get_editable_manifest(
+                    EditableKind::CiliumNetworkPolicy,
+                    &namespace,
+                    "smoke-policy",
+                )
+                .await
+                .expect("read updated CiliumNetworkPolicy");
+            assert!(updated.yaml.contains("kmy-rune-smoke-v2"));
+
+            let delete_preview = task_kube
+                .preview_delete_resource(
+                    EditableKind::CiliumNetworkPolicy,
+                    &namespace,
+                    "smoke-policy",
+                )
+                .await
+                .expect("dry-run delete CiliumNetworkPolicy");
+            assert_eq!(delete_preview.name, "smoke-policy");
+            assert!(delete_preview.yaml.contains("smoke-policy"));
+            task_kube
+                .delete_resource(
+                    EditableKind::CiliumNetworkPolicy,
+                    &namespace,
+                    "smoke-policy",
+                )
+                .await
+                .expect("delete CiliumNetworkPolicy");
+            assert!(
+                task_kube
+                    .get_editable_manifest(
+                        EditableKind::CiliumNetworkPolicy,
+                        &namespace,
+                        "smoke-policy",
+                    )
+                    .await
+                    .is_err(),
+                "deleted CiliumNetworkPolicy should no longer exist"
+            );
+        })
+        .await;
+
+        let cleanup = kube.delete_namespace(&namespace).await;
+        outcome.expect("live Cilium dry-run/create/edit/delete roundtrip");
+        cleanup.expect("delete temporary namespace");
     }
 }

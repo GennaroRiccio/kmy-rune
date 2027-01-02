@@ -6904,6 +6904,39 @@ mod tests {
     }
 
     #[test]
+    fn cilium_partial_access_feeds_diagnostics_and_write_guard() {
+        let (mut state, _commands) = test_state_with_commands();
+        let warning = "Could not list CiliumEndpoint: 403 Forbidden";
+        let mut snapshot = cilium_snapshot();
+        snapshot.available_kinds = vec!["CiliumNode".into(), "CiliumNetworkPolicy".into()];
+        snapshot.access_warnings = vec![warning.into()];
+        state.apply(Update::Cilium(Some(snapshot)));
+
+        let diagnostics = state.cilium_diagnostics();
+        let access = diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.category == "Access")
+            .expect("partial access warning should be surfaced in diagnostics");
+        assert_eq!(access.severity, CiliumDiagnosticSeverity::Warning);
+        assert_eq!(access.message, warning);
+
+        assert!(state.cilium_kind_editable(EditableKind::CiliumNetworkPolicy));
+        assert!(!state.cilium_kind_editable(EditableKind::CiliumCIDRGroup));
+        state.create_manifest(EditableKind::CiliumCIDRGroup, "");
+        assert!(state.manifest_editor.is_none());
+        assert!(state.toasts.iter().any(|toast| {
+            !toast.ok
+                && toast
+                    .title
+                    .contains("Cilium editing is disabled for CiliumCIDRGroup")
+                && toast.title.contains("partial Cilium view warnings")
+        }));
+
+        state.create_manifest(EditableKind::CiliumNetworkPolicy, "prod");
+        assert!(state.manifest_editor.is_some());
+    }
+
+    #[test]
     fn cilium_phase3_manifest_editor_validates_and_tracks_available_kinds() {
         let (mut state, mut commands) = test_state_with_commands();
         let mut snapshot = cilium_snapshot();

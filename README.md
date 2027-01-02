@@ -52,6 +52,8 @@ it couldn't read.
 - **[Calico](docs/guide.md#calico-capability-and-security-matrix)** — Inspect policies, IP pools, IPAM utilization, BGP peers and operator health. Editing supported resources requires the `projectcalico.org/v3` API. Internal Calico resources remain read-only.
 - **[Cilium](docs/guide.md#cilium-capability-matrix)** — Inspect nodes, endpoints, identities, IP pools, agent configuration, optional Hubble Relay/UI status and recent events. Diagnostics cover component pod health, endpoint state and identities, node IPAM status, configuration anomalies and policy guardrails. Search namespaced and clusterwide policies and review L3/L4/L7 rules, deny precedence and directional default-deny settings. Edit supported Cilium CRDs through the shared manifest editor with server-side dry-run, `resourceVersion` pinning, diff/risk review, pool-overlap and CIDR-reference guardrails, and delete dry-run previews; internal Cilium resources remain read-only.
 
+**Cilium limits:** `v2alpha1` kinds are optional and may change between Cilium releases; `generic-veth` chaining limits some dataplane features; Hubble Relay/UI are optional Helm-gated components reported only when their pods are visible; diagnostics read watched Kubernetes resources and never execute inside agent pods (`pods/exec` is not required).
+
 ## Configuration
 
 The app runs without a configuration file. To set defaults, create `kmy-rune.toml`
@@ -96,14 +98,17 @@ The default test suite uses mock Kubernetes responses and headless UI tests.
 [CI](.github/workflows/rust.yml) builds and tests on Linux, Windows and macOS.
 
 <details>
-<summary>Optional read-only tests against a live cluster</summary>
+<summary>Optional tests against a live cluster</summary>
 
 Set `KUBECONFIG` to a trusted test cluster and run the test for the installed CNI:
 
 ```sh
 cargo test --locked live_calico_snapshot_reports_cluster_state -- --ignored --nocapture
 cargo test --locked live_cilium_snapshot_reports_cluster_state -- --ignored --nocapture
+cargo test --locked live_cilium_manifest_dry_run_roundtrip -- --ignored --nocapture
 ```
+
+The snapshot tests are read-only. The Cilium roundtrip creates a uniquely named temporary namespace and `CiliumNetworkPolicy`, previews a create/edit/delete through server-side dry-run, applies them and deletes the namespace afterwards; it needs permission to create and delete namespaces and `ciliumnetworkpolicies`.
 
 </details>
 
